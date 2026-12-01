@@ -83,8 +83,10 @@ class DataFetcher:
         })
         self.klines_15m: deque = deque(maxlen=250)
         self.klines_1h: deque = deque(maxlen=250)
+        self.klines_btc_4h: deque = deque(maxlen=250)
         self._last_15m_ts: int = 0  # 마지막으로 저장된 15m 캔들 timestamp
         self._last_1h_ts: int = 0
+        self._last_btc_4h_ts: int = 0
 
     @staticmethod
     def _remove_incomplete_candle(df: pd.DataFrame, interval_sec: int) -> pd.DataFrame:
@@ -124,8 +126,16 @@ class DataFetcher:
         if raw_1h:
             self._last_1h_ts = raw_1h[-1][0]
 
+        # BTC 4h 캔들 (거시 추세 필터용)
+        raw_btc_4h = await self.fetch_ohlcv("BTC/USDT:USDT", "4h", limit=250)
+        for candle in raw_btc_4h:
+            self.klines_btc_4h.append(candle)
+        if raw_btc_4h:
+            self._last_btc_4h_ts = raw_btc_4h[-1][0]
+
         logger.info(
-            f"[DataFetcher] 초기화 완료: 15m={len(self.klines_15m)}개, 1h={len(self.klines_1h)}개"
+            f"[DataFetcher] 초기화 완료: 15m={len(self.klines_15m)}개, "
+            f"1h={len(self.klines_1h)}개, BTC_4h={len(self.klines_btc_4h)}개"
         )
 
     def get_15m_dataframe(self) -> Optional[pd.DataFrame]:
@@ -153,6 +163,16 @@ class DataFetcher:
         df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
         df = df.set_index("timestamp")
         return self._remove_incomplete_candle(df, interval_sec=3600)
+
+    def get_btc_4h_dataframe_completed(self) -> Optional[pd.DataFrame]:
+        """완성된 BTC 4h 캔들만 반환 (look-ahead bias 차단)."""
+        if len(self.klines_btc_4h) < 2:
+            return None
+        data = list(self.klines_btc_4h)
+        df = pd.DataFrame(data, columns=["timestamp", "open", "high", "low", "close", "volume"])
+        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+        df = df.set_index("timestamp")
+        return self._remove_incomplete_candle(df, interval_sec=14400)
 
     async def close(self):
         """ccxt exchange 연결 정리."""
@@ -254,46 +274,71 @@ class MetaFilter:
         }
 
 
+class BTC4hTrendFilter:
+    """BTC 4h 거시 추세 필터 (EMA20 vs EMA200 + ADX >= 20)."""
+
+    EMA_FAST = 20
+    EMA_SLOW = 200
+    ADX_THRESHOLD = 20
+
+    def __init__(self, data_fetcher: DataFetcher):
+        self.data_fetcher = data_fetcher
+        self._cached_state: Optional[str] = None
+        self._cache_ts: Optional[pd.Timestamp] = None
+
+    def get_trend(self) -> str:
+        """'LONG_ALLOWED' | 'SHORT_ALLOWED' | 'WAIT' 반환."""
+        df = self.data_fetcher.get_btc_4h_dataframe_completed()
+        if df is None or len(df) < self.EMA_SLOW:
+            return "WAIT"
+        last_ts = df.index[-1]
+        if self._cached_state is not None and self._cache_ts == last_ts:
+            return self._cached_state
+        df = df.copy()
+        ema_f = ta.ema(df["close"], length=self.EMA_FAST).iloc[-1]
+        ema_s = ta.ema(df["close"], length=self.EMA_SLOW).iloc[-1]
+        adx = ta.adx(df["high"], df["low"], df["close"], length=14)["ADX_14"].iloc[-1]
+        if pd.isna(ema_f) or pd.isna(ema_s) or pd.isna(adx) or adx < self.ADX_THRESHOLD:
+            state = "WAIT"
+        elif ema_f > ema_s:
+            state = "LONG_ALLOWED"
+        else:
+            state = "SHORT_ALLOWED"
+        self._cached_state = state
+        self._cache_ts = last_ts
+        return state
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Module 3: TriggerStrategy
 # ═══════════════════════════════════════════════════════════════════
 
 class TriggerStrategy:
     """
-    15분봉 Volume-backed Pullback 패턴을 3캔들 시퀀스로 인식.
-
-    3캔들 시퀀스:
-      t-2: 기준 캔들 (Vol_SMA20 산출 기준)
-      t-1: 풀백 캔들 (EMA 이탈 + 거래량 고갈 확인)
-      t  : 돌파 캔들 (가장 최근 완성된 캔들, EMA 복귀 확인)
+    15분봉 Volume-backed Pullback (latch_max4_ema20).
+    최근 MAX_PULLBACK_AGE(4) 캔들 이내에 EMA 이탈 + 거래량 고갈이 발생했고,
+    현재 완성 캔들(t)에서 EMA를 추세 방향으로 복귀할 때 진입 신호를 생성한다.
     """
 
-    EMA_PERIOD = 15
+    EMA_PERIOD = 20
     VOL_SMA_PERIOD = 20
     VOL_THRESHOLD = 0.50  # vol < vol_sma20 * 0.50
+    MAX_PULLBACK_AGE = 4  # 눌림 감지 후 최대 4캔들(1h) 이내 복귀 유효
 
     def __init__(self):
         self._last_info: Dict = {}
 
     def _calc_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
-        """15m DataFrame에 EMA15, Vol_SMA20 계산."""
+        """15m DataFrame에 EMA20, Vol_SMA20 계산."""
         df = df.copy()
-        df["ema15"] = ta.ema(df["close"], length=self.EMA_PERIOD)
+        df["ema_p"] = ta.ema(df["close"], length=self.EMA_PERIOD)
         df["vol_sma20"] = df["volume"].rolling(self.VOL_SMA_PERIOD).mean()
         return df
 
     def generate_signal(self, df_15m: pd.DataFrame, meta_state: str) -> str:
         """
-        3캔들 시퀀스 기반 진입 신호 생성.
-
-        Args:
-            df_15m: 15분봉 DataFrame (OHLCV)
-            meta_state: 'LONG_ALLOWED' | 'SHORT_ALLOWED' | 'WAIT'
-
-        Returns:
-            'EXECUTE_LONG' | 'EXECUTE_SHORT' | 'HOLD'
+        최대 MAX_PULLBACK_AGE 캔들 이내 눌림 + 거래량 고갈 후 현재 봉 EMA 복귀 시 진입 신호 생성.
         """
-        # Step 1: 데이터 유효성
         if meta_state == "WAIT":
             self._last_info = {"signal": "HOLD", "reason": "meta_state=WAIT"}
             return "HOLD"
@@ -303,27 +348,22 @@ class TriggerStrategy:
             return "HOLD"
 
         df = self._calc_indicators(df_15m)
+        t = df.iloc[-1]
+        t_1 = df.iloc[-2]
+        t_2 = df.iloc[-3]
 
-        # Step 2: 캔들 인덱싱
-        t = df.iloc[-1]    # 최근 완성 캔들 (돌파 확인)
-        t_1 = df.iloc[-2]  # 직전 캔들 (풀백 확인)
-        t_2 = df.iloc[-3]  # 그 이전 캔들 (Vol SMA 기준)
-
-        # NaN 체크
-        if (pd.isna(t["ema15"]) or pd.isna(t_1["ema15"])
-                or pd.isna(t_2["vol_sma20"])):
+        if pd.isna(t["ema_p"]) or pd.isna(t_1["ema_p"]) or pd.isna(t_2["vol_sma20"]):
             self._last_info = {"signal": "HOLD", "reason": "지표 NaN"}
             return "HOLD"
 
         vol_sma20_t2 = t_2["vol_sma20"]
         vol_t1 = t_1["volume"]
         vol_ratio = vol_t1 / vol_sma20_t2 if vol_sma20_t2 > 0 else float("inf")
-        vol_dry = vol_ratio < self.VOL_THRESHOLD
 
-        # 공통 info 구성
         self._last_info = {
-            "ema15_t": float(t["ema15"]),
-            "ema15_t1": float(t_1["ema15"]),
+            "ema20_t": float(t["ema_p"]),
+            "ema15_t": float(t["ema_p"]),
+            "ema15_t1": float(t_1["ema_p"]),
             "vol_sma20_t2": float(vol_sma20_t2),
             "vol_t1": float(vol_t1),
             "vol_ratio": round(vol_ratio, 4),
@@ -331,51 +371,43 @@ class TriggerStrategy:
             "close_t": float(t["close"]),
         }
 
-        # Step 3: LONG 시그널
-        if meta_state == "LONG_ALLOWED":
-            pullback = t_1["close"] < t_1["ema15"]     # t-1 EMA 아래로 이탈
-            resumption = t["close"] > t["ema15"]        # t EMA 위로 복귀
+        def _has_recent_pullback(is_long: bool) -> tuple[bool, float]:
+            max_lookback = min(self.MAX_PULLBACK_AGE, len(df) - 3)
+            for age in range(1, max_lookback + 1):
+                bar = df.iloc[-1 - age]
+                ref = df.iloc[-2 - age]
+                if pd.isna(bar["ema_p"]) or pd.isna(ref["vol_sma20"]) or ref["vol_sma20"] <= 0:
+                    continue
+                ratio = bar["volume"] / ref["vol_sma20"]
+                pulled = (bar["close"] < bar["ema_p"]) if is_long else (bar["close"] > bar["ema_p"])
+                if pulled and ratio < self.VOL_THRESHOLD:
+                    return True, ratio
+            return False, vol_ratio
 
-            if pullback and vol_dry and resumption:
+        if meta_state == "LONG_ALLOWED":
+            has_pb, pb_ratio = _has_recent_pullback(is_long=True)
+            resumption = t["close"] > t["ema_p"]
+            if has_pb and resumption:
                 self._last_info.update({
                     "signal": "EXECUTE_LONG",
-                    "reason": f"풀백 이탈 + 거래량 고갈({vol_ratio:.2f}) + 돌파 복귀",
+                    "reason": f"풀백 이탈 + 거래량 고갈({pb_ratio:.2f}) + EMA{self.EMA_PERIOD} 복귀",
                 })
                 return "EXECUTE_LONG"
-
-            reasons = []
-            if not pullback:
-                reasons.append(f"이탈 없음(close_t1={t_1['close']:.4f} >= ema15={t_1['ema15']:.4f})")
-            if not vol_dry:
-                reasons.append(f"거래량 과다({vol_ratio:.2f} >= {self.VOL_THRESHOLD})")
-            if not resumption:
-                reasons.append(f"복귀 실패(close_t={t['close']:.4f} <= ema15={t['ema15']:.4f})")
-            self._last_info.update({"signal": "HOLD", "reason": " | ".join(reasons)})
+            self._last_info.update({"signal": "HOLD", "reason": "조건 미충족"})
             return "HOLD"
 
-        # Step 4: SHORT 시그널
         if meta_state == "SHORT_ALLOWED":
-            pullback = t_1["close"] > t_1["ema15"]     # t-1 EMA 위로 이탈
-            resumption = t["close"] < t["ema15"]        # t EMA 아래로 복귀
-
-            if pullback and vol_dry and resumption:
+            has_pb, pb_ratio = _has_recent_pullback(is_long=False)
+            resumption = t["close"] < t["ema_p"]
+            if has_pb and resumption:
                 self._last_info.update({
                     "signal": "EXECUTE_SHORT",
-                    "reason": f"풀백 이탈 + 거래량 고갈({vol_ratio:.2f}) + 돌파 복귀",
+                    "reason": f"풀백 이탈 + 거래량 고갈({pb_ratio:.2f}) + EMA{self.EMA_PERIOD} 복귀",
                 })
                 return "EXECUTE_SHORT"
-
-            reasons = []
-            if not pullback:
-                reasons.append(f"이탈 없음(close_t1={t_1['close']:.4f} <= ema15={t_1['ema15']:.4f})")
-            if not vol_dry:
-                reasons.append(f"거래량 과다({vol_ratio:.2f} >= {self.VOL_THRESHOLD})")
-            if not resumption:
-                reasons.append(f"복귀 실패(close_t={t['close']:.4f} >= ema15={t['ema15']:.4f})")
-            self._last_info.update({"signal": "HOLD", "reason": " | ".join(reasons)})
+            self._last_info.update({"signal": "HOLD", "reason": "조건 미충족"})
             return "HOLD"
 
-        # Step 5: 기본값
         self._last_info.update({"signal": "HOLD", "reason": f"미지원 meta_state={meta_state}"})
         return "HOLD"
 
@@ -680,17 +712,38 @@ class MTFPullbackBot:
     LOOP_INTERVAL = 1   # 초 (TimeframeSync 4초 윈도우를 놓치지 않기 위해)
     POLL_INTERVAL = 30  # 데이터 폴링 주기 (초)
 
-    def __init__(self, symbol: str = "XRP/USDT:USDT"):
+    def __init__(
+        self,
+        symbol: str = "XRP/USDT:USDT",
+        use_btc_filter: bool = True,
+        decision_gate=None,
+        open_positions_counter=None,
+        max_positions: int = 3,
+    ):
         self.symbol = symbol
         self.fetcher = DataFetcher(symbol=symbol)
         self.meta = MetaFilter(self.fetcher)
+        self.btc_filter = BTC4hTrendFilter(self.fetcher) if use_btc_filter else None
         self.trigger = TriggerStrategy()
         self.executor = ExecutionManager(symbol=symbol)
+        self.decision_gate = decision_gate
+        self._open_positions_counter = open_positions_counter
+        self._max_positions = max_positions
         self.notifier = DiscordNotifier(
             webhook_url=os.getenv("DISCORD_WEBHOOK_URL", ""),
         )
         self._last_15m_check_ts: int = 0  # 중복 체크 방지
         self._last_poll_ts: float = 0  # 마지막 폴링 시각
+        # Binance Demo(Testnet) 실주문 연동 (BINANCE_TESTNET=true & MTF_DEMO_ORDER=true)
+        self._demo_exchange = None
+        if (os.getenv("BINANCE_TESTNET", "").lower() in ("true", "1", "yes")
+                and os.getenv("MTF_DEMO_ORDER", "").lower() in ("true", "1", "yes")):
+            from src.config import Config
+            from src.exchange import BinanceFuturesClient
+            cfg = Config()
+            raw_sym = symbol.split(":")[0].replace("/", "")
+            self._demo_exchange = BinanceFuturesClient(cfg, symbol=raw_sym)
+            logger.info(f"[MTFBot] Binance Demo 실주문 연동 활성화: {raw_sym}")
 
     async def run(self):
         """메인 루프: 30초 폴링 → 15m 캔들 close 감지 → 신호 판정."""
@@ -741,21 +794,45 @@ class MTFPullbackBot:
             await self.fetcher.close()
             logger.info("[MTFBot] 종료 완료")
 
+    @staticmethod
+    def _upsert_kline(buf: deque, candle: list, last_ts: int) -> int:
+        """동일 timestamp 캔들은 최신 OHLCV로 갱신하고, 새 캔들은 append한다."""
+        ts = candle[0]
+        if ts > last_ts:
+            buf.append(candle)
+            return ts
+        # 진행 중이거나 방금 마감된 기존 캔들을 최신 OHLCV로 덮어쓴다
+        for idx in range(len(buf) - 1, -1, -1):
+            if buf[idx][0] == ts:
+                buf[idx] = candle
+                break
+            if buf[idx][0] < ts:
+                break
+        return last_ts
+
     async def _poll_and_update(self):
-        """데이터 폴링 업데이트."""
+        """데이터 폴링 업데이트 (동일 timestamp 캔들 덮어쓰기로 완성봉 OHLCV 보장)."""
         # 15m
         raw_15m = await self.fetcher.fetch_ohlcv(self.symbol, "15m", limit=3)
         for candle in raw_15m:
-            if candle[0] > self.fetcher._last_15m_ts:
-                self.fetcher.klines_15m.append(candle)
-                self.fetcher._last_15m_ts = candle[0]
+            self.fetcher._last_15m_ts = self._upsert_kline(
+                self.fetcher.klines_15m, candle, self.fetcher._last_15m_ts
+            )
 
         # 1h
         raw_1h = await self.fetcher.fetch_ohlcv(self.symbol, "1h", limit=3)
         for candle in raw_1h:
-            if candle[0] > self.fetcher._last_1h_ts:
-                self.fetcher.klines_1h.append(candle)
-                self.fetcher._last_1h_ts = candle[0]
+            self.fetcher._last_1h_ts = self._upsert_kline(
+                self.fetcher.klines_1h, candle, self.fetcher._last_1h_ts
+            )
+
+        # BTC 4h
+        if self.btc_filter is not None:
+            raw_btc_4h = await self.fetcher.fetch_ohlcv("BTC/USDT:USDT", "4h", limit=3)
+            for candle in raw_btc_4h:
+                self.fetcher._last_btc_4h_ts = self._upsert_kline(
+                    self.fetcher.klines_btc_4h, candle, self.fetcher._last_btc_4h_ts
+                )
 
     async def _on_15m_close(self):
         """15m 캔들 종료 시 신호 판정."""
@@ -782,14 +859,61 @@ class MTFPullbackBot:
             f"ATR: {atr_str} | Close: {last_close:.4f} | Pos: {pos_info}"
         )
 
-        signal = self.trigger.generate_signal(df_15m, meta_state)
+        btc_state = self.btc_filter.get_trend() if self.btc_filter is not None else meta_state
+        effective_meta = meta_state if (meta_state == btc_state) else "WAIT"
+
+        # Market Intel 실시간 갱신 (대시보드 /api/intel용)
+        funding_rate = None
+        atr_pct = (atr / last_close * 100.0) if (atr and last_close > 0) else 0.0
+        if self.decision_gate is not None:
+            try:
+                fr_info = await self.fetcher.exchange.fetch_funding_rate(self.symbol)
+                if isinstance(fr_info, dict) and fr_info.get("fundingRate") is not None:
+                    funding_rate = float(fr_info["fundingRate"])
+            except Exception:
+                pass
+            self.decision_gate.store.update_global(btc_4h_trend=btc_state)
+            self.decision_gate.store.update_symbol(self.symbol, {
+                "price": round(last_close, 6),
+                "meta_state": meta_state,
+                "adx_1h": round(adx_val, 2) if adx_val is not None else None,
+                "atr": round(atr, 6) if atr else None,
+                "atr_pct": round(atr_pct, 3),
+                "funding_rate": funding_rate,
+                "position": self.executor.current_position or "NONE",
+            })
+
+        signal = self.trigger.generate_signal(df_15m, effective_meta)
         info = self.trigger.get_trigger_info()
 
         if signal != "HOLD":
-            logger.info(f"[MTFBot] 신호: {signal} | {info.get('reason', '')}")
+            # 멀티심볼 최대 동시 포지션 제한
+            if (self._open_positions_counter is not None
+                    and self._open_positions_counter() >= self._max_positions):
+                logger.info(f"[MTFBot] 최대 동시 포지션({self._max_positions}) 도달 — {self.symbol} 진입 스킵")
+                return
+
+            # TypeSafe Jev Pre-Trade Decision Gate (기본 shadow_mode=True)
+            if self.decision_gate is not None:
+                side_str = "LONG" if signal == "EXECUTE_LONG" else "SHORT"
+                verdict = await self.decision_gate.evaluate_entry(
+                    symbol=self.symbol,
+                    side=side_str,
+                    price=last_close,
+                    atr_pct=atr_pct,
+                    funding_rate=funding_rate,
+                    btc_4h_trend=btc_state,
+                )
+                if not verdict.allow_trade:
+                    logger.warning(f"[MTFBot] Jev Gate 차단: {self.symbol} {side_str} ({verdict.reason})")
+                    return
+
+            logger.info(f"[MTFBot] 신호: {signal} | BTC_4h={btc_state} | {info.get('reason', '')}")
             current_price = last_close
             result = self.executor.execute(signal, current_price, atr)
             if result:
+                if self._demo_exchange is not None:
+                    await self._place_demo_order(result)
                 logger.info(f"[MTFBot] 거래 기록: {result}")
                 side = result["action"]
                 sl_dist = abs(result["entry_price"] - result["sl_price"])
@@ -805,6 +929,35 @@ class MTFPullbackBot:
         else:
             logger.info(f"[MTFBot] HOLD | {info.get('reason', '')}")
 
+    async def _place_demo_order(self, result: dict) -> None:
+        """Binance Demo(Testnet) 마켓에 시장가 진입 + SL/TP 주문을 전송한다."""
+        try:
+            ex = self._demo_exchange
+            bal = await ex.get_balance()
+            qty = ex.calculate_quantity(balance=bal, price=result["entry_price"], leverage=10, margin_ratio=0.10)
+            if qty <= 0:
+                logger.warning(f"[MTFBot] Demo 주문 스킵: 잔고={bal:.2f}, 수량=0")
+                return
+            await ex.set_margin_type("ISOLATED")
+            await ex.set_leverage(10)
+            side = "BUY" if result["action"] == "LONG" else "SELL"
+            close_side = "SELL" if result["action"] == "LONG" else "BUY"
+            await ex.place_order(side=side, quantity=qty)
+            await ex.place_order(
+                side=close_side, quantity=qty, order_type="STOP_MARKET",
+                stop_price=ex._round_price(result["sl_price"]), reduce_only=True,
+            )
+            await ex.place_order(
+                side=close_side, quantity=qty, order_type="TAKE_PROFIT_MARKET",
+                stop_price=ex._round_price(result["tp_price"]), reduce_only=True,
+            )
+            logger.success(
+                f"[MTFBot][DEMO] 실주문 체결 완료: {result['action']} qty={qty} "
+                f"SL={result['sl_price']:.4f} TP={result['tp_price']:.4f}"
+            )
+        except Exception as e:
+            logger.error(f"[MTFBot][DEMO] 주문 전송 실패: {e}")
+
     def _check_sl_tp(self):
         """현재 가격으로 SL/TP 도달 여부 확인 (15m 캔들 high/low 기반)."""
         df_15m = self.fetcher.get_15m_dataframe()
@@ -819,6 +972,15 @@ class MTFPullbackBot:
 
         if pos is None or sl is None or tp is None:
             return
+
+        # 진입 시점 이전(또는 진입 직전 완성된) 캔들로 즉시 청산되는 버그 방지
+        if self.executor._entry_ts:
+            entry_dt = pd.Timestamp(self.executor._entry_ts)
+            if entry_dt.tzinfo is None:
+                entry_dt = entry_dt.tz_localize("UTC")
+            candle_close_dt = df_15m.index[-1] + pd.Timedelta(minutes=15)
+            if candle_close_dt <= entry_dt:
+                return
 
         hit_sl = hit_tp = False
         if pos == "LONG":

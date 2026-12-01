@@ -220,6 +220,7 @@ class TradingBot:
             self._entry_price = float(position["entryPrice"])
             self._entry_quantity = abs(amt)
             self._entry_time_ms = int(float(position.get("updateTime", time.time() * 1000)))
+            await self.risk.register_position(self.symbol, self.current_trade_side)
             entry = float(position["entryPrice"])
             logger.info(
                 f"[{self.symbol}] 기존 포지션 복구: {self.current_trade_side} | "
@@ -240,13 +241,18 @@ class TradingBot:
             open_orders = await self.exchange.get_open_orders()
             has_sl = any(o.get("type") == "STOP_MARKET" for o in open_orders)
             has_tp = any(o.get("type") == "TAKE_PROFIT_MARKET" for o in open_orders)
-            # 오픈 주문에서 SL/TP 가격 복원 (가격 기반 close_reason 판별용)
+            # 오픈 주문에서 SL/TP 가격 및 ID 복원 (고아 주문 정리 및 close_reason 판별용)
             for o in open_orders:
                 otype = o.get("type", "")
+                oid = o.get("orderId") or o.get("algoId")
                 if otype == "STOP_MARKET":
                     self._sl_price = float(o.get("stopPrice", 0))
+                    if oid is not None:
+                        self._sl_order_id = oid
                 elif otype == "TAKE_PROFIT_MARKET":
                     self._tp_price = float(o.get("stopPrice", 0))
+                    if oid is not None:
+                        self._tp_order_id = oid
             if has_sl and has_tp:
                 return
             missing = []
@@ -256,8 +262,18 @@ class TradingBot:
                 missing.append("TP")
             logger.warning(f"[{self.symbol}] {'/'.join(missing)} 주문 누락 감지 — 재배치")
 
-            # 캔들 데이터로 ATR 기반 SL/TP 계산
+            # 캔들 데이터로 ATR 기반 SL/TP 계산 (스트림 프리로드 전이면 거래소에서 직접 조회)
             primary_df = self.stream.get_dataframe(self.symbol)
+            if primary_df is None and hasattr(self.stream, "_preload_history"):
+                try:
+                    await self.stream._preload_history(
+                        api_key=self.config.api_key,
+                        api_secret=self.config.api_secret,
+                        testnet=self.config.testnet,
+                    )
+                    primary_df = self.stream.get_dataframe(self.symbol)
+                except Exception as preload_err:
+                    logger.warning(f"[{self.symbol}] SL/TP 복구용 캔들 프리로드 실패: {preload_err}")
             if primary_df is None:
                 logger.warning(f"[{self.symbol}] 캔들 데이터 부족 — SL/TP 재배치 건너뜀")
                 return
@@ -272,20 +288,26 @@ class TradingBot:
             )
             sl_side = "SELL" if self.current_trade_side == "LONG" else "BUY"
             if not has_sl:
-                await self.exchange.place_order(
+                sl_res = await self.exchange.place_order(
                     side=sl_side, quantity=qty,
                     order_type="STOP_MARKET",
                     stop_price=self.exchange._round_price(sl),
                     reduce_only=True,
                 )
+                self._sl_price = sl
+                if isinstance(sl_res, dict):
+                    self._sl_order_id = sl_res.get("orderId") or sl_res.get("algoId")
                 logger.info(f"[{self.symbol}] SL 재배치: {sl:.4f}")
             if not has_tp:
-                await self.exchange.place_order(
+                tp_res = await self.exchange.place_order(
                     side=sl_side, quantity=qty,
                     order_type="TAKE_PROFIT_MARKET",
                     stop_price=self.exchange._round_price(tp),
                     reduce_only=True,
                 )
+                self._tp_price = tp
+                if isinstance(tp_res, dict):
+                    self._tp_order_id = tp_res.get("orderId") or tp_res.get("algoId")
                 logger.info(f"[{self.symbol}] TP 재배치: {tp:.4f}")
         except Exception as e:
             logger.warning(f"[{self.symbol}] SL/TP 재배치 실패: {e}")
@@ -342,23 +364,6 @@ class TradingBot:
         return change
 
     async def process_candle(self, df, btc_df=None, eth_df=None):
-        # Demo 모드: 시그널/필터 전부 우회, 포지션 없을 때만 1회 LONG 진입 (UDS 검증용)
-        if self.config.testnet:
-            ind = Indicators(df)
-            df_with_indicators = ind.calculate_all()
-            current_price = df_with_indicators["close"].iloc[-1]
-            # 로컬 상태 + 바이낸스 포지션 모두 체크
-            if self.current_trade_side is not None:
-                logger.info(f"[{self.symbol}] [DEMO] 포지션 보유 중 (로컬) — SL/TP 대기 | 현재가: {current_price:.4f}")
-                return
-            position = await self.exchange.get_position()
-            if position is not None:
-                logger.info(f"[{self.symbol}] [DEMO] 포지션 보유 중 (바이낸스) — SL/TP 대기 | 현재가: {current_price:.4f}")
-                return
-            logger.info(f"[{self.symbol}] [DEMO] 강제 LONG 진입 | 현재가: {current_price:.4f}")
-            await self._open_position("LONG", df_with_indicators)
-            return
-
         self.ml_filter.check_and_reload()
 
         # 가격 수익률 계산 (oi_price_spread용)
@@ -441,37 +446,30 @@ class TradingBot:
                 )
 
     async def _open_position(self, signal: str, df):
-        # 동시 진입 시 잔고 레이스 방지: entry_lock으로 잔고 조회→주문→등록을 직렬화
+        # 동시 진입 시 잔고 및 포지션 한도 레이스 방지: entry_lock 안에서 재확인→주문→등록 직렬화
         async with self.risk._entry_lock:
+            if not await self.risk.can_open_new_position(self.symbol, signal):
+                logger.info(f"[{self.symbol}] entry_lock 내 포지션 한도 재확인 탈락 — 진입 취소")
+                return
             balance = await self.exchange.get_balance()
             num_symbols = len(self.config.symbols)
             per_symbol_balance = balance / num_symbols
             price = df["close"].iloc[-1]
-            margin_ratio = self.risk.get_dynamic_margin_ratio(per_symbol_balance)
+            margin_ratio = self.risk.get_dynamic_margin_ratio(balance)
             quantity = self.exchange.calculate_quantity(
                 balance=per_symbol_balance, price=price, leverage=self.config.leverage, margin_ratio=margin_ratio
             )
             logger.info(f"[{self.symbol}] 포지션 크기: 잔고={per_symbol_balance:.2f}/{balance:.2f} USDT, 증거금비율={margin_ratio:.1%}, 수량={quantity}")
-            # Demo 모드: 고정 퍼센트 SL/TP (ATR이 너무 작아 즉시 트리거 방지)
-            if self.config.testnet:
-                sl_pct = 0.005  # 0.5%
-                tp_pct = 0.02
-                if signal == "LONG":
-                    stop_loss = price * (1 - sl_pct)
-                    take_profit = price * (1 + tp_pct)
-                else:
-                    stop_loss = price * (1 + sl_pct)
-                    take_profit = price * (1 - tp_pct)
+            atr = df["atr"].iloc[-1]
+            if pd.isna(atr) or atr <= 0:
+                logger.warning(f"[{self.symbol}] ATR 무효({atr}) — 주문 건너뜀")
+                return
+            if signal == "LONG":
+                stop_loss = price - atr * self.strategy.atr_sl_mult
+                take_profit = price + atr * self.strategy.atr_tp_mult
             else:
-                # df는 이미 calculate_all() 적용된 df_with_indicators이므로
-                # Indicators를 재생성하지 않고 ATR을 직접 사용
-                atr = df["atr"].iloc[-1]
-                if signal == "LONG":
-                    stop_loss = price - atr * self.strategy.atr_sl_mult
-                    take_profit = price + atr * self.strategy.atr_tp_mult
-                else:
-                    stop_loss = price + atr * self.strategy.atr_sl_mult
-                    take_profit = price - atr * self.strategy.atr_tp_mult
+                stop_loss = price + atr * self.strategy.atr_sl_mult
+                take_profit = price - atr * self.strategy.atr_tp_mult
 
             notional = quantity * price
             if quantity <= 0 or notional < self.exchange.MIN_NOTIONAL:
@@ -645,8 +643,8 @@ class TradingBot:
                 return
 
             # 실전 API에서 algo order는 ot=MARKET로 오므로 MANUAL로 판별됨
-            # → SL/TP 가격과 exit_price 비교로 재판별
-            if close_reason == "MANUAL" and self._sl_price and self._tp_price:
+            # 단, 반대신호 재진입(_is_reentering) 중에는 SL/TP로 덮어쓰지 않는다.
+            if close_reason == "MANUAL" and not self._is_reentering and self._sl_price and self._tp_price:
                 sl_dist = abs(exit_price - self._sl_price)
                 tp_dist = abs(exit_price - self._tp_price)
                 close_reason = "SL" if sl_dist < tp_dist else "TP"

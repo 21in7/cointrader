@@ -123,6 +123,7 @@ class BacktestConfig:
     signal_threshold: int = 3
     adx_threshold: float = 25.0
     volume_multiplier: float = 2.5
+    enable_kill_switch: bool = False  # 백테스트 기본 OFF (전체 기간 평가를 위해)
 
     WARMUP = 60  # 지표 안정화에 필요한 캔들 수
 
@@ -174,8 +175,10 @@ class BacktestRiskManager:
         return True
 
     def record_trade(self, net_pnl: float):
-        """거래 기록 후 Kill Switch 검사."""
+        """거래 기록 후 Kill Switch 검사 (enable_kill_switch=True일 때만 발동)."""
         self._trade_history.append(net_pnl)
+        if not self.cfg.enable_kill_switch:
+            return
         # Fast Kill: 8연속 순손실
         if len(self._trade_history) >= self._FAST_KILL_STREAK:
             recent = self._trade_history[-self._FAST_KILL_STREAK:]
@@ -368,15 +371,15 @@ class Backtester:
             # 에퀴티 기록
             self._record_equity(ts, current_prices=latest_prices)
 
-            # 1) 일일 손실 체크
-            if not self.risk.is_trading_allowed():
-                continue
-
-            # 2) SL/TP 체크 (보유 포지션)
+            # 1) SL/TP 체크 (보유 포지션 — 일일 손실 한도와 무관하게 항상 실행)
             if sym in self.positions:
                 closed = self._check_sl_tp(sym, row, ts)
                 if closed:
                     continue
+
+            # 2) 일일 손실 / 킬스위치 체크 (신규 진입만 차단)
+            if not self.risk.is_trading_allowed():
+                continue
 
             # 3) 반대 시그널 재진입
             if sym in self.positions and signal != "HOLD":

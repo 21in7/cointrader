@@ -23,9 +23,14 @@ async def _daily_reset_loop(risk: RiskManager):
 
 
 async def _graceful_shutdown(bots: list[TradingBot], tasks: list[asyncio.Task]):
-    """모든 봇의 오픈 주문 취소 후 태스크를 정리한다."""
-    logger.info("Graceful shutdown 시작 — 오픈 주문 취소 중...")
+    """포지션이 없는 봇의 오픈 주문만 취소하고(열린 포지션의 SL/TP는 보존) 태스크를 정리한다."""
+    logger.info("Graceful shutdown 시작 — 미체결 주문 정리 중...")
     for bot in bots:
+        if bot.current_trade_side is not None:
+            logger.info(
+                f"[{bot.symbol}] 열린 {bot.current_trade_side} 포지션 보호를 위해 SL/TP 주문 유지"
+            )
+            continue
         try:
             await asyncio.wait_for(bot.exchange.cancel_all_orders(), timeout=5)
             logger.info(f"[{bot.symbol}] 오픈 주문 취소 완료")

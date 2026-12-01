@@ -91,7 +91,9 @@ class BinanceFuturesClient:
         return round(price, self.price_precision)
 
     def calculate_quantity(self, balance: float, price: float, leverage: int, margin_ratio: float) -> float:
-        """동적 증거금 비율 기반 포지션 크기 계산 (최소 명목금액 $5 보장)"""
+        """동적 증거금 비율 기반 포지션 크기 계산 (잔고/가격 유효 시 최소 명목금액 $5 보장)"""
+        if balance <= 0 or price <= 0 or leverage <= 0 or margin_ratio <= 0:
+            return 0.0
         notional = balance * margin_ratio * leverage
         if notional < self.MIN_NOTIONAL:
             notional = self.MIN_NOTIONAL
@@ -127,7 +129,7 @@ class BinanceFuturesClient:
         balances = await self._run_api(self.client.futures_account_balance)
         for b in balances:
             if b["asset"] == "USDT":
-                return float(b["balance"])
+                return float(b.get("availableBalance", b["balance"]))
         return 0.0
 
     async def place_order(

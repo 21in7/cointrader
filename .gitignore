@@ -18,3 +18,4 @@ data/*.parquet
 .venv
 dashboard/ui/node_modules/
 dashboard/ui/dist/
+data/market_intel.json

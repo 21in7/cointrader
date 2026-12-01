@@ -3,14 +3,17 @@ dashboard_api.py — 멀티심볼 대시보드 API
 """
 
 import sqlite3
+import json
 import os
 import signal
+from pathlib import Path
 from fastapi import FastAPI, Query, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import contextmanager
 from typing import Optional
 
 DB_PATH = os.environ.get("DB_PATH", "/app/data/dashboard.db")
+MARKET_INTEL_PATH = os.environ.get("MARKET_INTEL_PATH", "/app/data/market_intel.json")
 PARSER_PID_FILE = os.environ.get("PARSER_PID_FILE", "/tmp/parser.pid")
 DASHBOARD_RESET_KEY = os.environ.get("DASHBOARD_RESET_KEY", "")
 CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "").split(",") if os.environ.get("CORS_ORIGINS") else ["*"]
@@ -164,6 +167,35 @@ def get_candles(symbol: str = Query(...), limit: int = Query(96, ge=1, le=1000))
     return {"candles": [dict(r) for r in reversed(rows)]}
 
 
+@app.get("/api/intel")
+def get_intel(symbol: Optional[str] = None):
+    """Market Intel (GPT 뉴스 요약, 펀딩비, 변동성 ATR%, BTC 4h 추세, TypeSafe Jev 판정) 반환."""
+    empty = {
+        "updated_at": None,
+        "btc_4h_trend": "WAIT",
+        "global_macro_summary": "",
+        "symbols": {},
+    }
+    candidates = [Path(MARKET_INTEL_PATH), Path("data/market_intel.json")]
+    data = empty
+    for p in candidates:
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                break
+            except Exception:
+                continue
+    if symbol:
+        sym_key = symbol.upper()
+        return {
+            "updated_at": data.get("updated_at"),
+            "btc_4h_trend": data.get("btc_4h_trend", "WAIT"),
+            "global_macro_summary": data.get("global_macro_summary", ""),
+            "symbols": {sym_key: data.get("symbols", {}).get(sym_key)} if sym_key in data.get("symbols", {}) else {},
+        }
+    return data
+
+
 @app.get("/api/health")
 def health():
     try:
@@ -177,8 +209,10 @@ def health():
 @app.post("/api/reset")
 def reset_db(x_api_key: Optional[str] = Header(None)):
     """DB 초기화 + 파서에 SIGHUP으로 재파싱 요청."""
-    # C1: API key 인증 (DASHBOARD_RESET_KEY가 설정된 경우)
-    if DASHBOARD_RESET_KEY and x_api_key != DASHBOARD_RESET_KEY:
+    # Fail-closed 인증: DASHBOARD_RESET_KEY가 비어 있으면 리셋 비활성화
+    if not DASHBOARD_RESET_KEY:
+        raise HTTPException(status_code=503, detail="reset disabled: DASHBOARD_RESET_KEY not configured")
+    if x_api_key != DASHBOARD_RESET_KEY:
         raise HTTPException(status_code=403, detail="invalid api key")
 
     with get_db() as db:

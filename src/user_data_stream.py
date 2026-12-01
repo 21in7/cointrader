@@ -27,6 +27,8 @@ class UserDataStream:
         self._on_order_filled = on_order_filled
         # 부분 체결 누적용: order_id → {rp, commission}
         self._partial_fills: dict[int, dict[str, float]] = {}
+        # 진입 수수료 누적용 (청산 시 net_pnl에서 함께 차감)
+        self._entry_commission: float = 0.0
 
     async def start(self, api_key: str, api_secret: str, testnet: bool = False) -> None:
         """User Data Stream 메인 루프 — 봇 종료 시까지 실행."""
@@ -41,12 +43,13 @@ class UserDataStream:
         반드시 새 인스턴스를 만들어야 한다.
         """
         while True:
-            client = await AsyncClient.create(
-                api_key=api_key,
-                api_secret=api_secret,
-                demo=testnet,
-            )
+            client = None
             try:
+                client = await AsyncClient.create(
+                    api_key=api_key,
+                    api_secret=api_secret,
+                    demo=testnet,
+                )
                 bm = BinanceSocketManager(client)
                 async with bm.futures_user_socket() as stream:
                     logger.info(f"User Data Stream 연결 완료 (심볼 필터: {self._symbol})")
@@ -64,10 +67,6 @@ class UserDataStream:
 
             except asyncio.CancelledError:
                 logger.info("User Data Stream 정상 종료")
-                try:
-                    await client.close_connection()
-                except Exception:
-                    pass
                 raise
 
             except Exception as e:
@@ -76,10 +75,11 @@ class UserDataStream:
                     f"{_RECONNECT_DELAY}초 후 재연결"
                 )
             finally:
-                try:
-                    await client.close_connection()
-                except Exception:
-                    pass
+                if client is not None:
+                    try:
+                        await client.close_connection()
+                    except Exception:
+                        pass
 
             await asyncio.sleep(_RECONNECT_DELAY)
 
@@ -112,7 +112,15 @@ class UserDataStream:
 
         # 청산 주문 판별: reduceOnly이거나 TP/SL 타입
         is_close = is_reduce or order_type in _CLOSE_ORDER_TYPES
+        comm_asset = order.get("N", "USDT")
+        fill_commission = abs(float(order.get("n", "0")))
+        if comm_asset and comm_asset != "USDT" and fill_commission > 0:
+            logger.warning(
+                f"[{self._symbol}] 비-USDT 수수료 자산({comm_asset}={fill_commission}) 감지 — USDT 환산 필요"
+            )
         if not is_close:
+            if comm_asset in ("", "USDT"):
+                self._entry_commission += fill_commission
             return
 
         logger.info(
@@ -121,31 +129,33 @@ class UserDataStream:
             f"reduce={is_reduce}, id={order_id}"
         )
 
-        fill_rp         = float(order.get("rp", "0"))
-        fill_commission  = abs(float(order.get("n", "0")))
+        fill_rp = float(order.get("rp", "0"))
+        exit_comm_usdt = fill_commission if comm_asset in ("", "USDT") else 0.0
 
         if order_status == "PARTIALLY_FILLED":
             # 부분 체결: rp와 commission을 누적
             if order_id not in self._partial_fills:
                 self._partial_fills[order_id] = {"rp": 0.0, "commission": 0.0}
             self._partial_fills[order_id]["rp"] += fill_rp
-            self._partial_fills[order_id]["commission"] += fill_commission
+            self._partial_fills[order_id]["commission"] += exit_comm_usdt
             logger.debug(
                 f"[{self._symbol}] 부분 체결 누적 (order_id={order_id}): "
-                f"rp={fill_rp:+.4f}, commission={fill_commission:.4f}"
+                f"rp={fill_rp:+.4f}, commission={exit_comm_usdt:.4f}"
             )
             return
 
         if order_status != "FILLED":
             return
 
-        # 최종 체결: 이전 부분 체결분 합산
+        # 최종 체결: 이전 부분 체결분 + 진입 수수료 합산
         accumulated = self._partial_fills.pop(order_id, {"rp": 0.0, "commission": 0.0})
         realized_pnl = accumulated["rp"] + fill_rp
-        commission   = accumulated["commission"] + fill_commission
+        entry_comm = self._entry_commission
+        self._entry_commission = 0.0
+        commission   = accumulated["commission"] + exit_comm_usdt + entry_comm
 
         net_pnl    = realized_pnl - commission
-        exit_price = float(order.get("ap", "0"))
+        exit_price = float(order.get("ap", "0")) or float(order.get("L", "0"))
 
         if exit_price == 0.0:
             logger.warning(

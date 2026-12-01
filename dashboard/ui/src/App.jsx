@@ -20,7 +20,11 @@ const api = async (path) => {
 const fmt = (n, d = 4) => (n != null ? Number(n).toFixed(d) : "—");
 const fmtTime = (iso) => {
   if (!iso) return "—";
-  const d = new Date(iso);
+  const normalized = typeof iso === "string" && iso.includes(" ") && !iso.includes("T")
+    ? iso.replace(" ", "T")
+    : iso;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return "—";
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 };
 const fmtDate = (s) => (s ? s.slice(5, 10).replace("-", "/") : "—");
@@ -282,19 +286,21 @@ export default function App() {
   const [tradesPage, setTradesPage] = useState(0);
   const [daily, setDaily] = useState([]);
   const [candles, setCandles] = useState([]);
+  const [intel, setIntel] = useState({ updated_at: null, btc_4h_trend: "WAIT", global_macro_summary: "", symbols: {} });
 
   /* ── 데이터 폴링 ─────────────────────────────────────────── */
   const fetchAll = useCallback(async () => {
     const sym = selectedSymbol ? `?symbol=${selectedSymbol}` : "";
     const symRequired = selectedSymbol || symbolsRef.current[0] || "XRPUSDT";
 
-    const [symRes, sRes, pRes, tRes, dRes, cRes] = await Promise.all([
+    const [symRes, sRes, pRes, tRes, dRes, cRes, iRes] = await Promise.all([
       api("/symbols"),
       api(`/stats${sym}`),
       api(`/position${sym}`),
       api(`/trades${sym}${sym ? "&" : "?"}limit=50&offset=${tradesPage * 50}`),
       api(`/daily${sym}`),
       api(`/candles?symbol=${symRequired}&limit=96`),
+      api(`/intel${sym}`),
     ]);
 
     if (symRes?.symbols) {
@@ -305,6 +311,8 @@ export default function App() {
       setStats(sRes);
       setIsLive(true);
       setLastUpdate(new Date());
+    } else {
+      setIsLive(false);
     }
     if (pRes) {
       setPositions(pRes.positions || []);
@@ -316,6 +324,7 @@ export default function App() {
     }
     if (dRes?.daily) setDaily(dRes.daily);
     if (cRes?.candles) setCandles(cRes.candles);
+    if (iRes && iRes.symbols) setIntel(iRes);
   }, [selectedSymbol, tradesPage]);
 
   useEffect(() => {
@@ -521,8 +530,58 @@ export default function App() {
               <StatCard icon="💰" label="총 수익" value={pnlSign(stats.total_pnl)} sub="USDT" accent="rgba(52,211,153,0.4)" />
               <StatCard icon="📊" label="승률" value={`${winRate}%`} sub={`${stats.wins}W / ${stats.losses}L`} accent="rgba(129,140,248,0.4)" />
               <StatCard icon="⚡" label="총 거래" value={stats.total_trades} sub={`평균 ${fmt(stats.avg_pnl)} USDT`} accent="rgba(251,191,36,0.3)" />
-              <StatCard icon="🎯" label="베스트" value={`+${fmt(stats.best_trade)}`} sub={`최저 ${fmt(stats.worst_trade)}`} accent="rgba(99,102,241,0.3)" />
+              <StatCard icon="🎯" label="베스트" value={pnlSign(stats.best_trade)} sub={`최저 ${fmt(stats.worst_trade)}`} accent="rgba(99,102,241,0.3)" />
             </div>
+
+            {/* Market Intel & TypeSafe Jev Gate */}
+            {(intel.global_macro_summary || Object.keys(intel.symbols || {}).length > 0) && (
+              <div style={{
+                background: S.surface, border: `1px solid ${S.border}`,
+                borderRadius: 12, padding: 16, marginBottom: 24,
+              }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: "#fff" }}>
+                    Market Intel &amp; TypeSafe Jev Gate
+                  </div>
+                  <div style={{ fontSize: 11, fontFamily: S.mono, color: S.text3 }}>
+                    BTC 4h: <span style={{ color: intel.btc_4h_trend === "LONG_ALLOWED" ? S.green : intel.btc_4h_trend === "SHORT_ALLOWED" ? "#f87171" : "#fbbf24" }}>{intel.btc_4h_trend || "WAIT"}</span>
+                  </div>
+                </div>
+                {intel.global_macro_summary && (
+                  <div style={{ fontSize: 12, color: "rgba(255,255,255,0.75)", marginBottom: 12, lineHeight: 1.5 }}>
+                    {intel.global_macro_summary}
+                  </div>
+                )}
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 8 }}>
+                  {Object.entries(intel.symbols || {}).map(([symKey, info]) => {
+                    if (!info) return null;
+                    const jev = info.jev || {};
+                    const verdict = jev.verdict || "ALLOW";
+                    const vColor = verdict === "PAUSE" ? "#f87171" : verdict === "CAUTION" ? "#fbbf24" : S.green;
+                    return (
+                      <div key={symKey} style={{
+                        background: S.surface2, border: `1px solid ${S.border}`,
+                        borderRadius: 8, padding: 10, fontSize: 11,
+                      }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                          <span style={{ fontWeight: 700, color: "#fff", fontFamily: S.mono }}>{symKey}</span>
+                          <span style={{ color: vColor, fontFamily: S.mono, fontWeight: 600 }}>
+                            {jev.shadow_mode ? `SHADOW:${verdict}` : verdict}
+                            {jev.adverse_prob != null ? ` (${(jev.adverse_prob * 100).toFixed(0)}%)` : ""}
+                          </span>
+                        </div>
+                        <div style={{ color: S.text3, fontFamily: S.mono, marginBottom: 6 }}>
+                          FR: {info.funding_rate != null ? `${(info.funding_rate * 100).toFixed(4)}%` : "—"} · ATR: {info.atr_pct != null ? `${info.atr_pct}%` : "—"} · {info.meta_state || "WAIT"}
+                        </div>
+                        <div style={{ color: "rgba(255,255,255,0.7)", lineHeight: 1.4 }}>
+                          {info.news_summary || "뉴스 요약 대기 중"}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* 차트 */}
             <div style={{

@@ -86,11 +86,16 @@ async def collect(symbols: list[str]):
 
         if out_path.exists():
             existing = pd.read_parquet(out_path)
-            # 중복 방지: 동일 timestamp가 이미 있으면 스킵
-            if row["timestamp"] in existing["timestamp"].values:
-                print(f"[SKIP] {symbol} ts={row['timestamp']} already exists")
+            existing["timestamp"] = pd.to_datetime(existing["timestamp"], utc=True)
+            row_ts = pd.Timestamp(row["timestamp"])
+            if row_ts.tzinfo is None:
+                row_ts = row_ts.tz_localize("UTC")
+            # 중복 방지: UTC 정규화 후 동일 timestamp 비교
+            if (existing["timestamp"] == row_ts).any():
+                print(f"[SKIP] {symbol} ts={row_ts} already exists")
                 continue
             combined = pd.concat([existing, new_df], ignore_index=True)
+            combined = combined.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
         else:
             combined = new_df
 

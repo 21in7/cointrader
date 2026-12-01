@@ -26,12 +26,14 @@ PID_FILE = os.environ.get("PARSER_PID_FILE", "/tmp/parser.pid")
 PATTERNS = {
     "signal": re.compile(
         r"(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
-        r".*\[(?P<symbol>\w+)\] 신호: (?P<signal>\w+) \|.*현재가: (?P<price>[\d.]+)"
+        r".*\[(?P<symbol>\w+)\] 신호: (?P<signal>\w+) \|"
+        r"(?:.*ADX=(?P<adx>[\d.]+))?"
+        r".*현재가: (?P<price>[\d.]+)"
     ),
 
     "adx": re.compile(
         r"(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
-        r".*\[(?P<symbol>\w+)\] ADX: (?P<adx>[\d.]+)"
+        r".*\[(?P<symbol>\w+)\] ADX[:=]\s*(?P<adx>[\d.]+)"
     ),
 
     "microstructure": re.compile(
@@ -83,7 +85,7 @@ PATTERNS = {
 
     "balance": re.compile(
         r"(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
-        r".*\[(?P<symbol>\w+)\] 기준 잔고 설정: (?P<balance>[\d.]+) USDT"
+        r".*(?:\[(?P<symbol>\w+)\] )?기준 잔고 설정: (?P<balance>[\d.]+) USDT"
     ),
 
     "ml_filter": re.compile(
@@ -183,11 +185,15 @@ class LogParser:
             CREATE INDEX IF NOT EXISTS idx_candles_symbol_ts ON candles(symbol, ts);
             CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
             CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades(symbol);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_unique
-                ON trades(symbol, entry_time, direction);
         """)
         self.conn.commit()
         self._migrate_deduplicate()
+        self.conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_unique
+                ON trades(symbol, entry_time, direction)
+        """)
+        self.conn.commit()
+        self._reset_requested = False
         self._load_state()
 
     def _migrate_deduplicate(self):
@@ -231,29 +237,25 @@ class LogParser:
         self._dirty = True
 
     def _handle_sigterm(self, signum, frame):
-        """Graceful shutdown — DB 커넥션을 안전하게 닫음."""
-        print("[LogParser] SIGTERM 수신 — 종료")
+        """Graceful shutdown — 플래그만 설정하고 메인 루프에서 안전하게 DB를 닫는다."""
+        print("[LogParser] SIGTERM 수신 — 종료 요청")
         self._shutdown = True
-        try:
-            if self._dirty:
-                self.conn.commit()
-            self.conn.close()
-        except Exception:
-            pass
-        try:
-            os.unlink(PID_FILE)
-        except OSError:
-            pass
-        sys.exit(0)
 
     def _handle_sighup(self, signum, frame):
-        """SIGHUP → 파싱 상태 초기화, 처음부터 재파싱."""
-        print("[LogParser] SIGHUP 수신 — 상태 초기화, 재파싱 시작")
+        """SIGHUP → 플래그만 설정하고 다음 스캔 시작 시 안전하게 초기화한다."""
+        print("[LogParser] SIGHUP 수신 — 재파싱 예약")
+        self._reset_requested = True
+
+    def _apply_reset_if_requested(self):
+        if not getattr(self, "_reset_requested", False):
+            return
+        self._reset_requested = False
         self._file_positions = {}
         self._current_positions = {}
         self._pending_candles = {}
         self.conn.execute("DELETE FROM parse_state")
         self.conn.commit()
+        self._dirty = False
 
     def _batch_commit(self):
         """배치 커밋 — _dirty 플래그가 설정된 경우에만 커밋."""
@@ -290,8 +292,11 @@ class LogParser:
             time.sleep(POLL_INTERVAL)
 
     def _scan_logs(self):
+        self._apply_reset_if_requested()
         log_files = sorted(set(glob.glob(os.path.join(LOG_DIR, "bot*.log"))))
         for filepath in log_files:
+            if self._shutdown or getattr(self, "_reset_requested", False):
+                break
             self._parse_file(filepath)
         self._batch_commit()
         self._cleanup_pending_candles()
@@ -423,6 +428,8 @@ class LogParser:
             price = float(m.group("price"))
             signal = m.group("signal")
             extra = self._pending_candles.get(symbol, {}).pop(ts_key, {})
+            if m.group("adx") and extra.get("adx") is None:
+                extra["adx"] = float(m.group("adx"))
 
             self._set_status(f"{symbol}:current_price", str(price))
             self._set_status(f"{symbol}:current_signal", signal)
@@ -513,6 +520,9 @@ class LogParser:
              json.dumps({"recovery": is_recovery}),
              rsi, macd_hist, atr),
         )
+        # 이미 존재하는 과거 거래 재파싱(예: 자정 로그 로테이션)이면 라이브 상태 덮어쓰기 금지
+        if cur.rowcount == 0:
+            return
         self._dirty = True
         self._current_positions[symbol] = {
             "id": cur.lastrowid,
@@ -523,19 +533,20 @@ class LogParser:
         self._set_status(f"{symbol}:position_status", "OPEN")
         self._set_status(f"{symbol}:position_direction", direction)
         self._set_status(f"{symbol}:position_entry_price", str(entry_price))
+        self._set_status(f"{symbol}:unrealized_pnl", "0")
+        self._set_status(f"{symbol}:unrealized_pnl_pct", "0")
         print(f"[LogParser] {symbol} 포지션 진입: {direction} @ {entry_price} (recovery={is_recovery})")
 
     # ── 포지션 청산 핸들러 ───────────────────────────────────────
     def _handle_close(self, ts, symbol, exit_price, expected_pnl, commission, net_pnl, reason):
-        # 해당 심볼의 OPEN 거래만 닫음
+        # 진입 시각이 청산 시각(ts) 이전인 OPEN 거래만 닫음 (자정 로테이션 재파싱 시 미래 OPEN 보호)
         open_trades = self.conn.execute(
-            "SELECT id FROM trades WHERE status='OPEN' AND symbol=? ORDER BY id DESC",
-            (symbol,),
+            "SELECT id FROM trades WHERE status='OPEN' AND symbol=? AND entry_time <= ? ORDER BY id DESC",
+            (symbol, ts),
         ).fetchall()
 
         if not open_trades:
-            print(f"[LogParser] 경고: {symbol} 청산 감지했으나 열린 포지션 없음")
-            self._current_positions.pop(symbol, None)
+            print(f"[LogParser] 경고: {symbol} 청산 감지했으나 해당 시각 이전 열린 포지션 없음")
             return
 
         primary_id = open_trades[0]["id"]
@@ -560,26 +571,29 @@ class LogParser:
             )
             print(f"[LogParser] {symbol} 중복 OPEN 거래 {len(stale_ids)}건 삭제")
 
-        # 심볼별 일별 요약 (trades 테이블에서 재계산 — idempotent)
+        # 심볼별 일별 요약 (trades 테이블에서 cumulative_pnl까지 재계산 — idempotent)
         day = ts[:10]
         row = self.conn.execute(
             """SELECT COUNT(*) as cnt,
-                      SUM(CASE WHEN net_pnl > 0 THEN 1 ELSE 0 END) as wins,
-                      SUM(CASE WHEN net_pnl <= 0 THEN 1 ELSE 0 END) as losses
+                      COALESCE(SUM(CASE WHEN net_pnl > 0 THEN 1 ELSE 0 END), 0) as wins,
+                      COALESCE(SUM(CASE WHEN net_pnl <= 0 THEN 1 ELSE 0 END), 0) as losses,
+                      COALESCE(SUM(net_pnl), 0.0) as total_pnl
                FROM trades WHERE status='CLOSED' AND symbol=? AND exit_time LIKE ?""",
             (symbol, f"{day}%"),
         ).fetchone()
         self.conn.execute(
-            """INSERT INTO daily_pnl(symbol, date, trade_count, wins, losses, last_updated)
-               VALUES(?, ?, ?, ?, ?, ?)
+            """INSERT INTO daily_pnl(symbol, date, cumulative_pnl, trade_count, wins, losses, last_updated)
+               VALUES(?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(symbol, date) DO UPDATE SET
-                 trade_count=?, wins=?, losses=?, last_updated=?""",
-            (symbol, day, row["cnt"], row["wins"], row["losses"], ts,
-             row["cnt"], row["wins"], row["losses"], ts),
+                 cumulative_pnl=?, trade_count=?, wins=?, losses=?, last_updated=?""",
+            (symbol, day, row["total_pnl"], row["cnt"], row["wins"], row["losses"], ts,
+             row["total_pnl"], row["cnt"], row["wins"], row["losses"], ts),
         )
         self._dirty = True
 
         self._set_status(f"{symbol}:position_status", "NONE")
+        self._set_status(f"{symbol}:unrealized_pnl", "0")
+        self._set_status(f"{symbol}:unrealized_pnl_pct", "0")
         print(f"[LogParser] {symbol} 포지션 청산: {reason} @ {exit_price}, PnL={net_pnl}")
         self._current_positions.pop(symbol, None)
 

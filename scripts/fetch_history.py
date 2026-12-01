@@ -105,11 +105,14 @@ async def _fetch_klines_with_client(
         "close_time", "quote_volume", "trades",
         "taker_buy_base", "taker_buy_quote", "ignore",
     ])
+    # 미완성(진행 중) 캔들 제외 — upsert_parquet에서 OHLCV가 영구 동결되는 버그 방지
+    now_ms = _now_ms()
+    df = df[df["close_time"].astype(int) <= now_ms]
     df = df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = df[col].astype(float)
     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-    df.set_index("timestamp", inplace=True)
+    df = df.drop_duplicates("timestamp").sort_values("timestamp").set_index("timestamp")
     return df
 
 
@@ -165,11 +168,11 @@ async def _fetch_oi_hist(
     """
     url = f"{_FAPI_BASE}/futures/data/openInterestHist"
     all_rows = []
-    # 30일 전부터 현재까지 수집
-    start_ts = int((datetime.now(timezone.utc) - timedelta(days=30)).timestamp() * 1000)
+    # Binance openInterestHist는 서버 시각 기준 30일 초과 시 HTTP 400(-1130) 반환 → 29일로 안전하게 설정
+    start_ts = int((datetime.now(timezone.utc) - timedelta(days=29)).timestamp() * 1000)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
-    print(f"  [{symbol}] OI 히스토리 수집 중 (최근 30일)...")
+    print(f"  [{symbol}] OI 히스토리 수집 중 (최근 29일)...")
     while start_ts < now_ms:
         params = {
             "symbol": symbol,
@@ -195,7 +198,7 @@ async def _fetch_oi_hist(
 
     df = pd.DataFrame(all_rows)
     df["timestamp"] = pd.to_datetime(df["timestamp"].astype(int), unit="ms", utc=True)
-    df = df.set_index("timestamp")
+    df = df.drop_duplicates("timestamp").sort_values("timestamp").set_index("timestamp")
     df = df[["sumOpenInterest", "sumOpenInterestValue"]].copy()
     df.columns = ["oi", "oi_value"]
     df["oi"] = df["oi"].astype(float)
@@ -263,9 +266,10 @@ def _merge_oi_funding(
     """
     result = candles.copy()
 
-    # OI 병합: 타임스탬프 기준 reindex + nearest fill
-    if not oi_df.empty:
-        oi_reindexed = oi_df.reindex(result.index, method="nearest", tolerance=pd.Timedelta("8min"))
+    # OI 병합: backward-only ffill (미래 OI 매칭 look-ahead bias 방지)
+    if not oi_df.empty and "oi_change" in oi_df.columns:
+        oi_clean = oi_df[~oi_df.index.duplicated(keep="last")].sort_index()
+        oi_reindexed = oi_clean.reindex(result.index, method="ffill", tolerance=pd.Timedelta("20min"))
         result["oi_change"] = oi_reindexed["oi_change"].fillna(0).astype(float)
     else:
         result["oi_change"] = 0.0

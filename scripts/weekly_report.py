@@ -80,7 +80,7 @@ def run_backtest(
 
 
 # ── 대시보드 API에서 실전 트레이드 가져오기 ──────────────────────────
-DASHBOARD_API_URL = os.getenv("DASHBOARD_API_URL", "http://10.1.10.24:8000")
+DASHBOARD_API_URL = os.getenv("DASHBOARD_API_URL", "http://10.1.10.24:8080")
 
 
 def fetch_live_trades(api_url: str = DASHBOARD_API_URL, limit: int = 500) -> list[dict]:
@@ -324,16 +324,16 @@ def format_report(data: dict) -> str:
             # 연속 손실 경고: 6회 이상이면 ⚠
             cl_warn = f" {_WARN}" if cl >= 6 else ""
             cl_str = f"연속손실 {cl}/{_FAST_KILL_STREAK}{cl_warn}"
-            # PF 표시
+            # PF 표시 (백테스트 pf_str 변수 섀도잉 방지)
             rpf = status["recent_pf"]
             if rpf is not None:
-                pf_str = f"{_SLOW_KILL_WINDOW}거래PF {rpf:.2f}"
+                ks_pf_str = f"{_SLOW_KILL_WINDOW}거래PF {rpf:.2f}"
             else:
                 n = status["total_trades"]
-                pf_str = f"{_SLOW_KILL_WINDOW}거래PF -.-- ({n}건)"
+                ks_pf_str = f"{_SLOW_KILL_WINDOW}거래PF -.-- ({n}건)"
             # KILLED 표시
             kill_tag = " \U0001F534 KILLED" if status["killed"] else ""
-            lines.append(f"  {short}:  {cl_str} | {pf_str}{kill_tag}")
+            lines.append(f"  {short}:  {cl_str} | {ks_pf_str}{kill_tag}")
 
     # ML 재도전 체크리스트
     ml = data["ml_trigger"]
@@ -476,13 +476,13 @@ def _calc_combined_summary(trades: list[dict], initial_balance: float = 1000.0) 
     gross_profit = sum(wins) if wins else 0.0
     gross_loss = abs(sum(losses)) if losses else 0.0
 
-    # 시간순 정렬 후 포트폴리오 equity curve 기반 MDD
+    # 시간순 정렬 후 포트폴리오 equity curve 기반 MDD (초기 잔고 포함)
     sorted_trades = sorted(trades, key=lambda t: t["exit_time"])
     sorted_pnls = [t["net_pnl"] for t in sorted_trades]
     cumulative = np.cumsum(sorted_pnls)
-    equity = initial_balance + cumulative
+    equity = np.concatenate([[initial_balance], initial_balance + cumulative])
     peak = np.maximum.accumulate(equity)
-    drawdown = (peak - equity) / peak
+    drawdown = np.where(peak > 0, (peak - equity) / peak, 0.0)
     mdd = float(np.max(drawdown)) * 100 if len(drawdown) > 0 else 0.0
 
     return {
@@ -534,16 +534,8 @@ def generate_report(
     # 3) 추이 로드
     trend = load_trend(report_dir)
 
-    # 4) 누적 트레이드 수 (실전 + 이전 리포트)
+    # 4) 누적 트레이드 수 (/api/stats는 이미 전체 기간 누적 closed trades를 반환하므로 중복 합산 금지)
     cumulative = live_count
-    rdir = Path(report_dir)
-    if rdir.exists():
-        for rpath in sorted(rdir.glob("report_*.json")):
-            try:
-                prev = json.loads(rpath.read_text())
-                cumulative += prev.get("live_trades", {}).get("count", 0)
-            except (json.JSONDecodeError, KeyError):
-                pass
 
     # 5) ML 트리거 체크
     current_pf = backtest_summary["profit_factor"]

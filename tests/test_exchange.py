@@ -88,9 +88,9 @@ def test_calculate_quantity_min_notional(client):
 
 
 def test_calculate_quantity_zero_balance(client):
-    """잔고 0이면 최소 명목금액 기반 수량 반환"""
+    """잔고 0이면 수량 0.0 반환 (무잔고 강제 주문 방지)"""
     qty = client.calculate_quantity(balance=0.0, price=2.5, leverage=10, margin_ratio=0.50)
-    assert qty > 0
+    assert qty == 0.0
 
 
 @pytest.mark.asyncio

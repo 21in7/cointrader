@@ -41,6 +41,7 @@ MTF_ADX_THRESHOLD = 20
 # 15m Trigger
 EMA_PULLBACK_LEN = 20
 VOL_DRY_RATIO = 0.5
+MAX_PULLBACK_AGE = 4  # 눌림 감지 후 최대 4캔들(1h) 이내 재개만 유효
 
 # SL/TP
 ATR_SL_MULT = 1.5
@@ -168,7 +169,7 @@ def run_backtest(df: pd.DataFrame, use_btc_filter: bool) -> list[Trade]:
     trades: list[Trade] = []
     in_trade = False
     current_trade: Trade | None = None
-    pullback_ready = False
+    pullback_age = 999
     pullback_side = ""
 
     for i in range(1, len(df)):
@@ -207,13 +208,13 @@ def run_backtest(df: pd.DataFrame, use_btc_filter: bool) -> list[Trade]:
 
         # NaN 체크
         if pd.isna(row.get("ema20")) or pd.isna(row.get("vol_ma20")) or pd.isna(row.get("atr_1h")):
-            pullback_ready = False
+            pullback_age = 999
             continue
 
         # ── XRP 1h Meta ──
         meta = get_xrp_meta(row)
         if meta == "HOLD":
-            pullback_ready = False
+            pullback_age = 999
             continue
 
         # ── BTC 추세 필터 ──
@@ -222,17 +223,17 @@ def run_backtest(df: pd.DataFrame, use_btc_filter: bool) -> list[Trade]:
         if use_btc_filter:
             # BTC UP → LONG만, BTC DOWN → SHORT만, NEUTRAL → 차단
             if btc_trend == "UP" and meta != "LONG":
-                pullback_ready = False
+                pullback_age = 999
                 continue
             elif btc_trend == "DOWN" and meta != "SHORT":
-                pullback_ready = False
+                pullback_age = 999
                 continue
             elif btc_trend == "NEUTRAL":
-                pullback_ready = False
+                pullback_age = 999
                 continue
 
-        # ── Pullback 감지 → 재개 확인 ──
-        if pullback_ready and pullback_side == meta:
+        # ── Pullback 감지 → 재개 확인 (MAX_PULLBACK_AGE 이내만 유효) ──
+        if pullback_age <= MAX_PULLBACK_AGE and pullback_side == meta:
             if pullback_side == "LONG" and row["close"] > row["ema20"]:
                 if i + 1 < len(df):
                     next_row = df.iloc[i + 1]
@@ -244,7 +245,7 @@ def run_backtest(df: pd.DataFrame, use_btc_filter: bool) -> list[Trade]:
                         tp=entry_price + atr * ATR_TP_MULT, btc_trend=btc_trend,
                     )
                     in_trade = True
-                    pullback_ready = False
+                    pullback_age = 999
                     continue
 
             elif pullback_side == "SHORT" and row["close"] < row["ema20"]:
@@ -258,19 +259,21 @@ def run_backtest(df: pd.DataFrame, use_btc_filter: bool) -> list[Trade]:
                         tp=entry_price - atr * ATR_TP_MULT, btc_trend=btc_trend,
                     )
                     in_trade = True
-                    pullback_ready = False
+                    pullback_age = 999
                     continue
 
         # ── Pullback 감지 ──
         vol_dry = row["volume"] < row["vol_ma20"] * VOL_DRY_RATIO
         if meta == "LONG" and row["close"] < row["ema20"] and vol_dry:
-            pullback_ready = True
+            pullback_age = 1
             pullback_side = "LONG"
         elif meta == "SHORT" and row["close"] > row["ema20"] and vol_dry:
-            pullback_ready = True
+            pullback_age = 1
             pullback_side = "SHORT"
-        elif meta != pullback_side:
-            pullback_ready = False
+        elif meta == pullback_side:
+            pullback_age += 1
+        else:
+            pullback_age = 999
 
     return trades
 

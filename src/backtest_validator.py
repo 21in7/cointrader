@@ -38,8 +38,12 @@ def validate(trades: list[dict], summary: dict, cfg) -> dict:
     # 결과 출력
     _print_results(results)
 
+    has_fail = any(not r.passed and r.level == "FAIL" for r in results)
+    has_warn = any(not r.passed and r.level == "WARNING" for r in results)
+    overall = "FAIL" if has_fail else ("WARNING" if has_warn else "PASS")
+
     return {
-        "overall": "PASS" if all(r.passed for r in results) else "FAIL",
+        "overall": overall,
         "checks": [
             {"name": r.name, "passed": r.passed, "level": r.level, "message": r.message}
             for r in results
@@ -119,18 +123,23 @@ def _check_invariants(trades: list[dict], cfg=None) -> list[CheckResult]:
         "수수료 양수 확인" if passed else f"위반 트레이드 인덱스: {bad_fees}",
     ))
 
-    # 5. 잔고가 음수가 된 적 없음
+    # 5. 잔고가 음수가 된 적 없음 (exit_time 기준 시간순 정렬 + NaN 검증)
     balance = cfg.initial_balance if cfg is not None else 1000.0
     min_balance = balance
-    for t in trades:
-        balance += t["net_pnl"]
+    has_nan_pnl = False
+    for t in sorted(trades, key=lambda x: pd.Timestamp(x["exit_time"])):
+        pnl = t["net_pnl"]
+        if pd.isna(pnl):
+            has_nan_pnl = True
+            break
+        balance += pnl
         min_balance = min(min_balance, balance)
-    passed = min_balance >= 0
+    passed = (not has_nan_pnl) and (min_balance >= 0)
     results.append(CheckResult(
         "no_negative_balance",
         passed,
         "FAIL",
-        "잔고 양수 유지" if passed else f"최저 잔고: {min_balance:.4f}",
+        "잔고 양수 유지" if passed else ("NaN PnL 감지" if has_nan_pnl else f"최저 잔고: {min_balance:.4f}"),
     ))
 
     return results
