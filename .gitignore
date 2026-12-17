@@ -19,3 +19,6 @@ data/*.parquet
 dashboard/ui/node_modules/
 dashboard/ui/dist/
 data/market_intel.json
+data/dashboard.db*
+data/trade_history/
+reports/

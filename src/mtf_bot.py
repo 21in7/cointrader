@@ -703,6 +703,111 @@ class ExecutionManager:
 # Main Loop: OOS Dry-run
 # ═══════════════════════════════════════════════════════════════════
 
+def compute_regime_risk_multiplier(
+    side: str,
+    atr_pct: float,
+    funding_rate: Optional[float],
+    jev_size_mult: float = 1.0,
+) -> tuple[float, list[str]]:
+    """
+    True OOS 실증 결과 기반 정량 레짐 + Jev 리스크 배수 산출:
+    - ATR% < 1.0% (저효율 횡보, PF 1.04) 또는 >= 2.2% (극단 변동, PF 1.00): 0.60x
+    - Crowded FR (동방향 |FR| >= 1.5 bps, PF 0.74): 0.50x
+    - Favorable FR (펀딩비 수취 방향 |FR| >= 0.5 bps, PF 1.79): 1.15x
+    - Jev CAUTION: 0.60x (shadow_mode=False일 때 반영)
+    """
+    mult = 1.0
+    tags: list[str] = []
+    if atr_pct > 0:
+        if atr_pct < 1.0:
+            mult *= 0.60
+            tags.append("low_atr")
+        elif atr_pct >= 2.2:
+            mult *= 0.60
+            tags.append("high_atr")
+    if funding_rate is not None:
+        fr_bps = funding_rate * 10000.0
+        is_long = side.upper() == "LONG"
+        if (is_long and fr_bps >= 1.5) or (not is_long and fr_bps <= -1.5):
+            mult *= 0.50
+            tags.append("crowded_fr")
+        elif (is_long and fr_bps <= -0.5) or (not is_long and fr_bps >= 0.5):
+            mult *= 1.15
+            tags.append("favorable_fr")
+    if jev_size_mult < 1.0:
+        mult *= max(0.0, jev_size_mult)
+        tags.append(f"jev_{jev_size_mult:.2f}x")
+    if mult > 0:
+        mult = max(0.30, min(1.25, mult))
+    return round(mult, 4), tags
+
+
+def compute_dynamic_sizing(
+    balance: float,
+    entry_price: float,
+    sl_price: float,
+    min_notional: float = 5.0,
+    risk_pct: float = 0.015,
+    max_leverage: int = 5,
+    max_margin_ratio: float = 0.30,
+) -> dict:
+    """
+    잔고·변동성(SL 거리)·심볼 최소주문금액(min_notional)에 따라
+    레버리지와 포지션 크기(명목가치/증거금비율)를 자동 산출한다.
+
+    원칙:
+    1. 건당 손절 리스크를 잔고의 risk_pct(기본 1.5%)로 고정 (ATR 변동성 역비례 사이징)
+    2. 격리 강제청산 거리가 SL 거리의 최소 2.5배 이상 되도록 레버리지 자동 조절 (2x ~ max_leverage)
+    3. 단일 포지션 증거금이 가용 잔고의 max_margin_ratio(기본 30%)를 넘지 않도록 상한 적용
+    4. min_notional 미달 시 리스크 상한(2*risk_pct)과 증거금 상한 내에서만 보정, 불가하면 스킵
+    """
+    if balance <= 0 or entry_price <= 0 or sl_price <= 0:
+        return {"skip": True, "reason": "invalid_input", "leverage": 2, "notional": 0.0, "margin_ratio": 0.0, "risk_pct": 0.0, "sl_pct": 0.0}
+
+    sl_pct = abs(entry_price - sl_price) / entry_price
+    if sl_pct <= 1e-6:
+        return {"skip": True, "reason": "zero_sl_distance", "leverage": 2, "notional": 0.0, "margin_ratio": 0.0, "risk_pct": 0.0, "sl_pct": 0.0}
+
+    # 격리 청산선(~0.85/lev) >= 2.5 * sl_pct → lev <= 0.34 / sl_pct
+    safe_lev = int(0.34 / sl_pct)
+    leverage = max(2, min(max_leverage, safe_lev))
+
+    # 고정 리스크(risk_pct) 기준 목표 명목가치
+    target_notional = (balance * risk_pct) / sl_pct
+    max_notional_by_margin = balance * max_margin_ratio * leverage
+    notional = min(target_notional, max_notional_by_margin)
+
+    # 거래소 최소 주문금액(min_notional) 체크
+    floor_notional = min_notional * 1.02
+    if notional < floor_notional:
+        bumped_risk = (floor_notional * sl_pct) / balance
+        bumped_margin_ratio = (floor_notional / leverage) / balance
+        if bumped_risk <= risk_pct * 2.0 and bumped_margin_ratio <= max_margin_ratio:
+            notional = floor_notional
+        else:
+            return {
+                "skip": True,
+                "reason": f"balance_too_small(min=${min_notional:.0f}, need_risk={bumped_risk*100:.1f}%, margin={bumped_margin_ratio*100:.0f}%)",
+                "leverage": leverage,
+                "notional": 0.0,
+                "margin_ratio": 0.0,
+                "risk_pct": bumped_risk,
+                "sl_pct": sl_pct,
+            }
+
+    margin_ratio = (notional / leverage) / balance
+    actual_risk = (notional * sl_pct) / balance
+    return {
+        "skip": False,
+        "reason": "ok",
+        "leverage": leverage,
+        "notional": round(notional, 2),
+        "margin_ratio": round(margin_ratio, 4),
+        "risk_pct": round(actual_risk, 4),
+        "sl_pct": round(sl_pct, 4),
+    }
+
+
 class MTFPullbackBot:
     """MTF Pullback Bot 메인 루프 — Dry-run OOS 검증용."""
 
@@ -734,32 +839,39 @@ class MTFPullbackBot:
         )
         self._last_15m_check_ts: int = 0  # 중복 체크 방지
         self._last_poll_ts: float = 0  # 마지막 폴링 시각
-        # Binance Demo(Testnet) 실주문 연동 (BINANCE_TESTNET=true & MTF_DEMO_ORDER=true)
+        self._last_pos_sync_ts: float = 0  # 거래소 실포지션 동기화 시각
+        # Binance 선물 실주문 연동:
+        #   - Demo:    BINANCE_TESTNET=true  & MTF_DEMO_ORDER=true
+        #   - Mainnet: BINANCE_TESTNET=false & MTF_LIVE_ORDER=true
         self._demo_exchange = None
-        if (os.getenv("BINANCE_TESTNET", "").lower() in ("true", "1", "yes")
-                and os.getenv("MTF_DEMO_ORDER", "").lower() in ("true", "1", "yes")):
+        self._order_mode = "DRY_RUN"
+        is_testnet = os.getenv("BINANCE_TESTNET", "").lower() in ("true", "1", "yes")
+        want_demo = os.getenv("MTF_DEMO_ORDER", "").lower() in ("true", "1", "yes")
+        want_live = os.getenv("MTF_LIVE_ORDER", "").lower() in ("true", "1", "yes")
+        if (is_testnet and want_demo) or (not is_testnet and want_live):
             from src.config import Config
             from src.exchange import BinanceFuturesClient
             cfg = Config()
             raw_sym = symbol.split(":")[0].replace("/", "")
             self._demo_exchange = BinanceFuturesClient(cfg, symbol=raw_sym)
-            logger.info(f"[MTFBot] Binance Demo 실주문 연동 활성화: {raw_sym}")
+            self._order_mode = "DEMO" if is_testnet else "MAINNET"
+            if is_testnet:
+                logger.info(f"[MTFBot] Binance Demo 실주문 연동 활성화: {raw_sym}")
+            else:
+                logger.warning(f"[MTFBot] Binance MAINNET 실거래 연동 활성화: {raw_sym}")
 
     async def run(self):
         """메인 루프: 30초 폴링 → 15m 캔들 close 감지 → 신호 판정."""
         logger.info(f"[MTFBot] 시작: {self.symbol} (Dry-run OOS 모드)")
 
         await self.fetcher.initialize()
+        if self._demo_exchange is not None:
+            await self._recover_demo_position()
 
-        # 초기 상태 출력
+        # 초기 상태 출력 (10종 동시 시작 시 Discord 429 방지를 위해 로그만 기록)
         meta_state = self.meta.get_market_state()
         atr = self.meta.get_current_atr()
-        logger.info(f"[MTFBot] 초기 상태: Meta={meta_state}, ATR={atr}")
-        self.notifier.notify_info(
-            f"**[MTF Dry-run] 봇 시작**\n"
-            f"심볼: `{self.symbol}` | Meta: `{meta_state}` | ATR: `{atr:.6f}`" if atr else
-            f"**[MTF Dry-run] 봇 시작**\n심볼: `{self.symbol}` | Meta: `{meta_state}` | ATR: N/A"
-        )
+        logger.info(f"[MTFBot] 초기 상태({self._order_mode}): Meta={meta_state}, ATR={atr}")
 
         try:
             while True:
@@ -781,9 +893,14 @@ class MTFPullbackBot:
                             await self._poll_and_update()  # 최신 데이터 보장
                             await self._on_15m_close()
 
-                    # 포지션 보유 중이면 SL/TP 모니터링
+                    # 포지션 보유 중이면 거래소 실포지션 동기화 (실주문 모드) 또는 캔들 SL/TP 체크 (Dry-run)
                     if self.executor.current_position is not None:
-                        self._check_sl_tp()
+                        if self._demo_exchange is not None:
+                            if now_mono - self._last_pos_sync_ts >= 60.0:
+                                await self._sync_exchange_position()
+                                self._last_pos_sync_ts = now_mono
+                        else:
+                            self._check_sl_tp()
 
                 except Exception as e:
                     logger.error(f"[MTFBot] 루프 에러: {e}")
@@ -809,6 +926,78 @@ class MTFPullbackBot:
             if buf[idx][0] < ts:
                 break
         return last_ts
+
+    async def _recover_demo_position(self) -> None:
+        """부팅 시 거래소(Demo/Mainnet)에 이미 열려 있는 포지션과 SL/TP 가격을 메모리에 복구한다."""
+        if self._demo_exchange is None:
+            return
+        try:
+            pos = await self._demo_exchange.get_position()
+            if not pos:
+                return
+            amt = float(pos.get("positionAmt", 0))
+            if amt == 0:
+                return
+            side = "LONG" if amt > 0 else "SHORT"
+            entry_price = float(pos.get("entryPrice", 0))
+            if entry_price <= 0:
+                return
+
+            close_side = "SELL" if side == "LONG" else "BUY"
+            sl_price = None
+            tp_price = None
+            try:
+                orders = await self._demo_exchange.get_open_orders()
+                for o in orders:
+                    if o.get("side") != close_side:
+                        continue
+                    otype = str(o.get("type") or "").upper()
+                    sp = float(o.get("stopPrice") or 0)
+                    lp = float(o.get("price") or 0)
+                    if otype in ("STOP_MARKET", "STOP") and sp > 0:
+                        sl_price = sp
+                    elif otype in ("TAKE_PROFIT_MARKET", "TAKE_PROFIT") and sp > 0:
+                        tp_price = sp
+                    elif otype == "LIMIT" and lp > 0:
+                        tp_price = lp
+            except Exception as oe:
+                logger.warning(f"[MTFBot][복구] 오픈 주문 조회 실패(ATR 폴백 사용): {oe}")
+
+            atr = self.meta.get_current_atr()
+            if atr and atr > 0:
+                if sl_price is None:
+                    sl_price = entry_price - atr * 1.5 if side == "LONG" else entry_price + atr * 1.5
+                if tp_price is None:
+                    tp_price = entry_price + atr * 2.3 if side == "LONG" else entry_price - atr * 2.3
+
+            self.executor.current_position = side
+            self.executor._entry_price = entry_price
+            self.executor._sl_price = sl_price
+            self.executor._tp_price = tp_price
+            self.executor._atr_at_entry = atr
+            self.executor._entry_ts = datetime.now(timezone.utc).isoformat()
+
+            if self.decision_gate is not None:
+                lev_val = int(pos.get("leverage") or 0)
+                if lev_val <= 0:
+                    try:
+                        notional = abs(float(pos.get("notional") or 0))
+                        iso_m = float(pos.get("isolatedMargin") or 0) - float(pos.get("unRealizedProfit") or 0)
+                        lev_val = max(1, round(notional / iso_m)) if iso_m > 0 else int(os.getenv("MTF_MAX_LEVERAGE", "5"))
+                    except Exception:
+                        lev_val = int(os.getenv("MTF_MAX_LEVERAGE", "5"))
+                self.decision_gate.store.update_symbol(self.symbol, {
+                    "position": side,
+                    "entry_price": entry_price,
+                    "leverage": lev_val,
+                    "unrealized_pnl": round(float(pos.get("unRealizedProfit") or 0.0), 4),
+                })
+            logger.info(
+                f"[MTFBot][복구] 기존 포지션 복구 완료: {self.symbol} {side} "
+                f"entry={entry_price:.4f} SL={sl_price} TP={tp_price}"
+            )
+        except Exception as e:
+            logger.warning(f"[MTFBot][복구] 포지션 복구 실패 (무시): {e}")
 
     async def _poll_and_update(self):
         """데이터 폴링 업데이트 (동일 timestamp 캔들 덮어쓰기로 완성봉 OHLCV 보장)."""
@@ -894,6 +1083,7 @@ class MTFPullbackBot:
                 return
 
             # TypeSafe Jev Pre-Trade Decision Gate (기본 shadow_mode=True)
+            jev_size_mult = 1.0
             if self.decision_gate is not None:
                 side_str = "LONG" if signal == "EXECUTE_LONG" else "SHORT"
                 verdict = await self.decision_gate.evaluate_entry(
@@ -904,6 +1094,7 @@ class MTFPullbackBot:
                     funding_rate=funding_rate,
                     btc_4h_trend=btc_state,
                 )
+                jev_size_mult = verdict.size_multiplier
                 if not verdict.allow_trade:
                     logger.warning(f"[MTFBot] Jev Gate 차단: {self.symbol} {side_str} ({verdict.reason})")
                     return
@@ -913,7 +1104,21 @@ class MTFPullbackBot:
             result = self.executor.execute(signal, current_price, atr)
             if result:
                 if self._demo_exchange is not None:
-                    await self._place_demo_order(result)
+                    placed = await self._place_demo_order(
+                        result,
+                        atr_pct=atr_pct,
+                        funding_rate=funding_rate,
+                        jev_size_mult=jev_size_mult,
+                    )
+                    if not placed:
+                        # 거래소 주문 미체결/스킵 시 메모리 포지션 롤백 (유령 포지션 방지)
+                        self.executor.current_position = None
+                        self.executor._entry_price = None
+                        self.executor._entry_ts = None
+                        self.executor._sl_price = None
+                        self.executor._tp_price = None
+                        self.executor._atr_at_entry = None
+                        return
                 logger.info(f"[MTFBot] 거래 기록: {result}")
                 side = result["action"]
                 sl_dist = abs(result["entry_price"] - result["sl_price"])
@@ -929,17 +1134,62 @@ class MTFPullbackBot:
         else:
             logger.info(f"[MTFBot] HOLD | {info.get('reason', '')}")
 
-    async def _place_demo_order(self, result: dict) -> None:
-        """Binance Demo(Testnet) 마켓에 시장가 진입 + SL/TP 주문을 전송한다."""
+    async def _place_demo_order(
+        self,
+        result: dict,
+        atr_pct: float = 0.0,
+        funding_rate: Optional[float] = None,
+        jev_size_mult: float = 1.0,
+    ) -> bool:
+        """Binance 선물(Demo/Mainnet)에 변동성·잔고·펀딩비·Jev 기반 동적 사이징으로 진입 + SL + Maker TP 주문을 전송한다."""
         try:
             ex = self._demo_exchange
             bal = await ex.get_balance()
-            qty = ex.calculate_quantity(balance=bal, price=result["entry_price"], leverage=10, margin_ratio=0.10)
+            base_risk_pct = float(os.getenv("MTF_RISK_PCT", "0.015"))
+            regime_mult, regime_tags = compute_regime_risk_multiplier(
+                side=result["action"],
+                atr_pct=atr_pct,
+                funding_rate=funding_rate,
+                jev_size_mult=jev_size_mult,
+            )
+            risk_pct = base_risk_pct * regime_mult
+            max_lev = int(os.getenv("MTF_MAX_LEVERAGE", "5"))
+            max_mr = float(os.getenv("MTF_MAX_MARGIN_RATIO", "0.30"))
+            sizing = compute_dynamic_sizing(
+                balance=bal,
+                entry_price=result["entry_price"],
+                sl_price=result["sl_price"],
+                min_notional=ex.min_notional,
+                risk_pct=risk_pct,
+                max_leverage=max_lev,
+                max_margin_ratio=max_mr,
+            )
+            if sizing["skip"]:
+                logger.warning(
+                    f"[MTFBot][{self._order_mode}] 동적 사이징 스킵 ({self.symbol}): 잔고=${bal:.2f}, "
+                    f"SL거리={sizing['sl_pct']*100:.2f}%, 배수={regime_mult:.2f}x({','.join(regime_tags) or 'base'}), "
+                    f"사유={sizing['reason']}"
+                )
+                return False
+            lev = sizing["leverage"]
+            qty = ex.calculate_quantity(
+                balance=bal,
+                price=result["entry_price"],
+                leverage=lev,
+                margin_ratio=sizing["margin_ratio"],
+            )
             if qty <= 0:
-                logger.warning(f"[MTFBot] Demo 주문 스킵: 잔고={bal:.2f}, 수량=0")
-                return
-            await ex.set_margin_type("ISOLATED")
-            await ex.set_leverage(10)
+                logger.warning(f"[MTFBot][{self._order_mode}] 주문 스킵: 잔고={bal:.2f}, 수량=0")
+                return False
+            try:
+                await ex.cancel_all_orders()
+            except Exception as cancel_err:
+                logger.debug(f"[MTFBot][{self._order_mode}] 진입 전 잔여 주문 정리 무시: {cancel_err}")
+            try:
+                await ex.set_margin_type("ISOLATED")
+            except Exception as mt_err:
+                logger.warning(f"[MTFBot][{self._order_mode}] 마진 타입 설정 스킵(계속 진행): {mt_err}")
+            await ex.set_leverage(lev)
             side = "BUY" if result["action"] == "LONG" else "SELL"
             close_side = "SELL" if result["action"] == "LONG" else "BUY"
             await ex.place_order(side=side, quantity=qty)
@@ -947,16 +1197,107 @@ class MTFPullbackBot:
                 side=close_side, quantity=qty, order_type="STOP_MARKET",
                 stop_price=ex._round_price(result["sl_price"]), reduce_only=True,
             )
-            await ex.place_order(
-                side=close_side, quantity=qty, order_type="TAKE_PROFIT_MARKET",
-                stop_price=ex._round_price(result["tp_price"]), reduce_only=True,
-            )
+            tp_rounded = ex._round_price(result["tp_price"])
+            tp_mode = "LIMIT(Maker)"
+            try:
+                await ex.place_order(
+                    side=close_side, quantity=qty, order_type="LIMIT",
+                    price=tp_rounded, reduce_only=True,
+                )
+            except Exception as tp_err:
+                tp_mode = "TAKE_PROFIT_MARKET(Fallback)"
+                logger.warning(f"[MTFBot][{self._order_mode}] Maker LIMIT TP 실패, 시장가 TP로 폴백: {tp_err}")
+                await ex.place_order(
+                    side=close_side, quantity=qty, order_type="TAKE_PROFIT_MARKET",
+                    stop_price=tp_rounded, reduce_only=True,
+                )
             logger.success(
-                f"[MTFBot][DEMO] 실주문 체결 완료: {result['action']} qty={qty} "
-                f"SL={result['sl_price']:.4f} TP={result['tp_price']:.4f}"
+                f"[MTFBot][{self._order_mode}] 실주문 체결 완료: {result['action']} qty={qty} "
+                f"lev={lev}x notional≈${sizing['notional']:.1f} risk={sizing['risk_pct']*100:.2f}% "
+                f"SL={result['sl_price']:.4f} TP={result['tp_price']:.4f} ({tp_mode})"
+            )
+            if self.decision_gate is not None:
+                self.decision_gate.store.update_symbol(self.symbol, {
+                    "position": result["action"],
+                    "entry_price": result["entry_price"],
+                    "leverage": lev,
+                    "unrealized_pnl": 0.0,
+                })
+            return True
+        except Exception as e:
+            logger.error(f"[MTFBot][{self._order_mode}] 주문 전송 실패: {e}")
+            return False
+
+    async def _sync_exchange_position(self) -> None:
+        """거래소 실제 포지션 유무를 조회해 봇 메모리 상태와 동기화한다 (캔들 추정 불일치 방지)."""
+        if self._demo_exchange is None or self.executor.current_position is None:
+            return
+        try:
+            pos = await self._demo_exchange.get_position()
+            if pos is not None and float(pos.get("positionAmt", 0)) != 0:
+                # 거래소 실포지션 미실현 손익·진입가·레버리지를 대시보드에 실시간 반영
+                if self.decision_gate is not None:
+                    u_pnl = float(pos.get("unRealizedProfit") or 0.0)
+                    ent = float(pos.get("entryPrice") or self.executor._entry_price or 0.0)
+                    mark = float(pos.get("markPrice") or 0.0)
+                    lev_val = int(pos.get("leverage") or 0)
+                    if lev_val <= 0:
+                        notional = abs(float(pos.get("notional") or 0))
+                        iso_m = float(pos.get("isolatedMargin") or 0) - u_pnl
+                        lev_val = max(1, round(notional / iso_m)) if iso_m > 0 else int(os.getenv("MTF_MAX_LEVERAGE", "5"))
+                    update_fields = {
+                        "position": self.executor.current_position,
+                        "entry_price": ent,
+                        "leverage": lev_val,
+                        "unrealized_pnl": round(u_pnl, 4),
+                    }
+                    if mark > 0:
+                        update_fields["price"] = mark
+                    self.decision_gate.store.update_symbol(self.symbol, update_fields)
+                return  # 거래소에 포지션이 살아 있으면 유지
+
+            # 거래소에서 이미 청산됨 → 청산가·사유 추정 후 로컬 마감 + 반대쪽 잔여 주문 정리
+            side = self.executor.current_position
+            entry = self.executor._entry_price or 0.0
+            sl = self.executor._sl_price
+            tp = self.executor._tp_price
+            df_15m = self.fetcher.get_15m_dataframe()
+            ref_price = float(df_15m.iloc[-1]["close"]) if (df_15m is not None and len(df_15m) > 0) else entry
+
+            exit_price = ref_price
+            reason = f"거래소 청산 동기화 ({ref_price:.4f})"
+            if sl is not None and tp is not None:
+                dist_sl = abs(ref_price - sl)
+                dist_tp = abs(ref_price - tp)
+                if dist_tp < dist_sl:
+                    exit_price = tp
+                    reason = f"TP 히트 ({tp:.4f})"
+                else:
+                    exit_price = sl
+                    reason = f"SL 히트 ({sl:.4f})"
+
+            pnl = (exit_price - entry) / entry if (side == "LONG" and entry > 0) else (
+                (entry - exit_price) / entry if entry > 0 else 0.0
+            )
+            pnl_bps = pnl * 10000.0
+            logger.info(
+                f"[MTFBot][{self._order_mode}] 거래소 청산 동기화: {self.symbol} {side} | "
+                f"{reason} | PnL: {pnl_bps:+.1f}bps"
+            )
+            self.executor.close_position(reason, exit_price, pnl_bps)
+            await self._cleanup_demo_orders()
+            if self.decision_gate is not None:
+                self.decision_gate.store.update_symbol(self.symbol, {
+                    "position": "NONE",
+                    "unrealized_pnl": None,
+                })
+            self.notifier.notify_info(
+                f"**[MTF {self._order_mode}] {self.symbol} {side} 청산**\n"
+                f"진입: `{entry:.4f}` → 청산: `{exit_price:.4f}` ({reason})\n"
+                f"PnL: `{pnl_bps:+.1f}bps`"
             )
         except Exception as e:
-            logger.error(f"[MTFBot][DEMO] 주문 전송 실패: {e}")
+            logger.warning(f"[MTFBot][{self._order_mode}] 거래소 포지션 동기화 실패 (다음 주기 재시도): {e}")
 
     def _check_sl_tp(self):
         """현재 가격으로 SL/TP 도달 여부 확인 (15m 캔들 high/low 기반)."""
@@ -996,6 +1337,7 @@ class MTFPullbackBot:
             pnl_bps = pnl * 10000
             logger.info(f"[MTFBot] SL+TP 동시 히트 → SL 우선 청산 | PnL: {pnl_bps:+.1f}bps")
             self.executor.close_position(f"SL 히트 ({exit_price:.4f})", exit_price, pnl_bps)
+            self._schedule_demo_order_cleanup()
             self.notifier.notify_info(
                 f"**[MTF Dry-run] {pos} SL 청산**\n"
                 f"진입: `{entry:.4f}` → 청산: `{exit_price:.4f}`\n"
@@ -1007,6 +1349,7 @@ class MTFPullbackBot:
             pnl_bps = pnl * 10000
             logger.info(f"[MTFBot] SL 히트 | 청산가: {exit_price:.4f} | PnL: {pnl_bps:+.1f}bps")
             self.executor.close_position(f"SL 히트 ({exit_price:.4f})", exit_price, pnl_bps)
+            self._schedule_demo_order_cleanup()
             self.notifier.notify_info(
                 f"**[MTF Dry-run] {pos} SL 청산**\n"
                 f"진입: `{entry:.4f}` → 청산: `{exit_price:.4f}`\n"
@@ -1018,11 +1361,29 @@ class MTFPullbackBot:
             pnl_bps = pnl * 10000
             logger.info(f"[MTFBot] TP 히트 | 청산가: {exit_price:.4f} | PnL: {pnl_bps:+.1f}bps")
             self.executor.close_position(f"TP 히트 ({exit_price:.4f})", exit_price, pnl_bps)
+            self._schedule_demo_order_cleanup()
             self.notifier.notify_info(
                 f"**[MTF Dry-run] {pos} TP 청산**\n"
                 f"진입: `{entry:.4f}` → 청산: `{exit_price:.4f}`\n"
                 f"PnL: `{pnl_bps:+.1f}bps`"
             )
+
+    def _schedule_demo_order_cleanup(self) -> None:
+        """청산 후 Binance Demo에 남아 있는 반대쪽 SL/TP 주문을 비동기로 취소한다."""
+        if self._demo_exchange is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._cleanup_demo_orders())
+        except RuntimeError:
+            pass
+
+    async def _cleanup_demo_orders(self) -> None:
+        try:
+            await self._demo_exchange.cancel_all_orders()
+            logger.info(f"[MTFBot][DEMO] 청산 후 잔여 주문 정리 완료: {self._demo_exchange.symbol}")
+        except Exception as e:
+            logger.warning(f"[MTFBot][DEMO] 청산 후 잔여 주문 정리 실패: {e}")
 
 
 # ═══════════════════════════════════════════════════════════════════

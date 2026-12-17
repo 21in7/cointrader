@@ -10,6 +10,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dashboard", "a
 _tmp_dir = tempfile.mkdtemp()
 _tmp_db_path = os.path.join(_tmp_dir, "test_dashboard.db")
 os.environ["DB_PATH"] = _tmp_db_path
+os.environ["MTF_TRADE_DIR"] = os.path.join(_tmp_dir, "mtf_trades")
+os.environ["MARKET_INTEL_PATH"] = os.path.join(_tmp_dir, "market_intel.json")
 os.environ["DASHBOARD_RESET_KEY"] = "test-reset-key"
 
 import dashboard_api  # noqa: E402
@@ -228,3 +230,45 @@ def test_health_error_no_detail_leak():
     data = r.json()
     assert data["status"] == "error"
     assert "/nonexistent" not in data.get("detail", "")
+
+
+def test_mtf_fallback_when_sqlite_empty(tmp_path, monkeypatch):
+    """SQLite가 비어 있을 때 MTF Market Intel 및 JSONL 거래 이력으로 폴백된다."""
+    import json
+    # SQLite 비우기
+    conn = sqlite3.connect(os.environ["DB_PATH"])
+    for tbl in ("trades", "daily_pnl", "bot_status", "candles"):
+        conn.execute(f"DELETE FROM {tbl}")
+    conn.commit()
+    conn.close()
+
+    intel_file = tmp_path / "market_intel.json"
+    intel_file.write_text(json.dumps({
+        "updated_at": "2026-12-03T13:00:00+00:00",
+        "btc_4h_trend": "SHORT_ALLOWED",
+        "symbols": {
+            "LINKUSDT": {"price": 8.42, "position": "SHORT", "meta_state": "SHORT_ALLOWED"},
+            "BTCUSDT": {"news_summary": "macro only"},
+        },
+    }), encoding="utf-8")
+
+    tdir = tmp_path / "trade_history"
+    tdir.mkdir()
+    (tdir / "mtf_linkusdt.jsonl").write_text(
+        json.dumps({"symbol": "LINK/USDT:USDT", "side": "SHORT", "entry_price": 8.5, "exit_price": 8.3, "entry_ts": "2026-12-03T10:00:00+00:00", "exit_ts": "2026-12-03T11:00:00+00:00", "pnl_bps": 235.3, "reason": "TP 히트"}) + "\n"
+        + json.dumps({"symbol": "LINK/USDT:USDT", "side": "LONG", "entry_price": 8.0, "exit_price": 8.1, "entry_ts": "2026-12-03T09:00:00+00:00", "exit_ts": "2026-12-03T09:05:00+00:00", "pnl_bps": 50.0, "reason": "test"}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(dashboard_api, "MARKET_INTEL_PATH", str(intel_file))
+    monkeypatch.setattr(dashboard_api, "MTF_TRADE_DIR", str(tdir))
+
+    assert client.get("/api/symbols").json()["symbols"] == ["LINKUSDT"]
+    pos = client.get("/api/position").json()
+    assert len(pos["positions"]) == 1 and pos["positions"][0]["direction"] == "SHORT"
+    trades = client.get("/api/trades").json()
+    assert trades["total"] == 1 and trades["trades"][0]["symbol"] == "LINKUSDT"
+    stats = client.get("/api/stats").json()
+    assert stats["total_trades"] == 1 and stats["pnl_unit"] == "bps" and stats["total_pnl"] == 235.3
+    daily = client.get("/api/daily").json()
+    assert len(daily["daily"]) == 1 and daily["daily"][0]["date"] == "2026-12-03"

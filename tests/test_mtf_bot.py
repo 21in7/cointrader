@@ -525,3 +525,107 @@ class TestExecutionManagerKillSwitch:
         assert em._killed is True
         # 다음 진입 차단
         assert em.execute("EXECUTE_LONG", 1.95, 0.01) is None
+
+
+class TestDynamicSizing:
+    def test_constant_risk_across_volatility(self):
+        from src.mtf_bot import compute_dynamic_sizing
+
+        # $73.8 잔고, 좁은 SL(2.5%) vs 넓은 SL(6.4%) → 둘 다 ~1.5% 리스크 유지
+        tight = compute_dynamic_sizing(73.8, entry_price=1.0, sl_price=0.975, min_notional=5.0)
+        wide = compute_dynamic_sizing(73.8, entry_price=1.0, sl_price=0.936, min_notional=5.0)
+        assert not tight["skip"] and not wide["skip"]
+        assert abs(tight["risk_pct"] - 0.015) < 0.002
+        assert abs(wide["risk_pct"] - 0.015) < 0.002
+        assert wide["notional"] < tight["notional"]
+
+    def test_extreme_volatility_lowers_leverage(self):
+        from src.mtf_bot import compute_dynamic_sizing
+
+        # SL이 10%로 매우 넓으면 레버리지가 3x로 자동 하향
+        s = compute_dynamic_sizing(100.0, entry_price=10.0, sl_price=9.0, min_notional=5.0, max_leverage=5)
+        assert not s["skip"]
+        assert s["leverage"] == 3
+
+    def test_min_notional_skips_when_balance_too_small(self):
+        from src.mtf_bot import compute_dynamic_sizing
+
+        # 잔고 $15에서 ETH(min_notional=$20, SL 6%)는 과리스크라 자동 스킵
+        s = compute_dynamic_sizing(15.0, entry_price=1500.0, sl_price=1410.0, min_notional=20.0)
+        assert s["skip"] is True
+        assert "balance_too_small" in s["reason"]
+
+    def test_small_balance_bumps_safely_within_caps(self):
+        from src.mtf_bot import compute_dynamic_sizing
+
+        # 잔고 $73.8에서 ETH(min_notional=$20, SL 5%)는 목표 명목가치 $22.1 > $20.4로 정상 통과
+        s = compute_dynamic_sizing(73.8, entry_price=1500.0, sl_price=1425.0, min_notional=20.0)
+        assert not s["skip"]
+        assert s["notional"] >= 20.0
+        assert s["margin_ratio"] <= 0.30
+
+    def test_regime_risk_multiplier(self):
+        from src.mtf_bot import compute_regime_risk_multiplier
+
+        # 적정 ATR(1.4%) + 펀딩비 수취 방향(SHORT & FR=+1.0bps) → 1.15x
+        m_fav, tags_fav = compute_regime_risk_multiplier("SHORT", atr_pct=1.4, funding_rate=0.0001)
+        assert m_fav == 1.15 and "favorable_fr" in tags_fav
+
+        # 저변동(0.7%) + 과열 추격(SHORT & FR=-2.0bps) → 0.6 * 0.5 = 0.30x (하한)
+        m_bad, tags_bad = compute_regime_risk_multiplier("SHORT", atr_pct=0.7, funding_rate=-0.0002)
+        assert m_bad == 0.30 and "low_atr" in tags_bad and "crowded_fr" in tags_bad
+
+        # Jev CAUTION(0.6x) 반영
+        m_caut, tags_caut = compute_regime_risk_multiplier("LONG", atr_pct=1.4, funding_rate=0.0, jev_size_mult=0.60)
+        assert m_caut == 0.60 and "jev_0.60x" in tags_caut
+
+    @pytest.mark.asyncio
+    async def test_recover_demo_position_restores_sl_tp(self):
+        from unittest.mock import AsyncMock, MagicMock
+        from src.mtf_bot import MTFPullbackBot
+
+        bot = MTFPullbackBot(symbol="XRP/USDT:USDT", use_btc_filter=False)
+        ex = MagicMock()
+        ex.get_position = AsyncMock(return_value={"positionAmt": "-100", "entryPrice": "0.8000"})
+        ex.get_open_orders = AsyncMock(return_value=[
+            {"side": "BUY", "type": "STOP_MARKET", "stopPrice": "0.8300", "price": "0"},
+            {"side": "BUY", "type": "LIMIT", "stopPrice": "0", "price": "0.7500"},
+        ])
+        bot._demo_exchange = ex
+        bot.meta.get_current_atr = MagicMock(return_value=0.02)
+
+        await bot._recover_demo_position()
+        assert bot.executor.current_position == "SHORT"
+        assert bot.executor._entry_price == pytest.approx(0.8000)
+        assert bot.executor._sl_price == pytest.approx(0.8300)
+        assert bot.executor._tp_price == pytest.approx(0.7500)
+
+    @pytest.mark.asyncio
+    async def test_sync_exchange_position_detects_close_and_cleans_orders(self):
+        import pandas as pd
+        from unittest.mock import AsyncMock, MagicMock
+        from src.mtf_bot import MTFPullbackBot
+
+        bot = MTFPullbackBot(symbol="TEST/USDT:USDT", use_btc_filter=False)
+        bot.executor.current_position = "SHORT"
+        bot.executor._entry_price = 1.00
+        bot.executor._sl_price = 1.03
+        bot.executor._tp_price = 0.95
+        bot.executor._entry_ts = "2026-12-06T08:00:00+00:00"
+        bot.fetcher.get_15m_dataframe = MagicMock(return_value=pd.DataFrame({"close": [0.948]}))
+
+        ex = MagicMock()
+        ex.symbol = "TESTUSDT"
+        ex.cancel_all_orders = AsyncMock()
+        # 1) 거래소에 아직 포지션 있음 → 유지
+        ex.get_position = AsyncMock(return_value={"positionAmt": "-50"})
+        bot._demo_exchange = ex
+        await bot._sync_exchange_position()
+        assert bot.executor.current_position == "SHORT"
+        assert ex.cancel_all_orders.await_count == 0
+
+        # 2) 거래소에서 청산됨 → 로컬 청산 + 잔여 주문 정리
+        ex.get_position = AsyncMock(return_value=None)
+        await bot._sync_exchange_position()
+        assert bot.executor.current_position is None
+        assert ex.cancel_all_orders.await_count == 1

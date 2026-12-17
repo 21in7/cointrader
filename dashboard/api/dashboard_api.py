@@ -12,8 +12,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import contextmanager
 from typing import Optional
 
-DB_PATH = os.environ.get("DB_PATH", "/app/data/dashboard.db")
+_DEFAULT_DB = "/app/data/dashboard.db" if Path("/app/data").exists() else "data/dashboard.db"
+DB_PATH = os.environ.get("DB_PATH", _DEFAULT_DB)
 MARKET_INTEL_PATH = os.environ.get("MARKET_INTEL_PATH", "/app/data/market_intel.json")
+MTF_TRADE_DIR = os.environ.get("MTF_TRADE_DIR", "data/trade_history")
 PARSER_PID_FILE = os.environ.get("PARSER_PID_FILE", "/tmp/parser.pid")
 DASHBOARD_RESET_KEY = os.environ.get("DASHBOARD_RESET_KEY", "")
 CORS_ORIGINS = os.environ.get("CORS_ORIGINS", "").split(",") if os.environ.get("CORS_ORIGINS") else ["*"]
@@ -39,14 +41,87 @@ def get_db():
         conn.close()
 
 
+def _load_intel_raw() -> dict:
+    empty = {
+        "updated_at": None,
+        "btc_4h_trend": "WAIT",
+        "global_macro_summary": "",
+        "symbols": {},
+    }
+    for p in (Path(MARKET_INTEL_PATH), Path("data/market_intel.json")):
+        if p.exists():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+    return empty
+
+
+def _norm_sym(sym: str) -> str:
+    return sym.split(":")[0].replace("/", "").upper()
+
+
+def _load_mtf_trades(symbol: Optional[str] = None) -> list[dict]:
+    """MTF JSONL 거래 이력을 대시보드 스키마로 로드한다 (테스트 픽스처 제외)."""
+    tdir = Path(MTF_TRADE_DIR)
+    if not tdir.exists():
+        return []
+    records: list[dict] = []
+    idx = 0
+    for path in sorted(tdir.glob("mtf_*.jsonl")):
+        if "test" in path.name.lower():
+            continue
+        try:
+            for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                r = json.loads(ln)
+                if str(r.get("reason", "")).strip().lower() == "test":
+                    continue
+                sym = _norm_sym(str(r.get("symbol", "")))
+                if not sym or (symbol and sym != symbol.upper()):
+                    continue
+                idx += 1
+                pnl_bps = float(r.get("pnl_bps", 0.0) or 0.0)
+                records.append({
+                    "id": idx,
+                    "symbol": sym,
+                    "direction": r.get("side", "LONG"),
+                    "entry_time": r.get("entry_ts", ""),
+                    "exit_time": r.get("exit_ts", ""),
+                    "entry_price": r.get("entry_price"),
+                    "exit_price": r.get("exit_price"),
+                    "quantity": None,
+                    "leverage": 10,
+                    "sl": r.get("sl_price"),
+                    "tp": r.get("tp_price"),
+                    "atr": r.get("atr"),
+                    "net_pnl": round(pnl_bps, 2),
+                    "commission": 0.0,
+                    "status": "CLOSED",
+                    "close_reason": r.get("reason", ""),
+                })
+        except Exception:
+            continue
+    records.sort(key=lambda x: x.get("exit_time") or "", reverse=True)
+    return records
+
+
 @app.get("/api/symbols")
 def get_symbols():
-    """활성 심볼 목록 반환."""
+    """활성 심볼 목록 반환 (SQLite 우선, 비어 있으면 MTF Market Intel 폴백)."""
     with get_db() as db:
         rows = db.execute(
             "SELECT DISTINCT key FROM bot_status WHERE key LIKE '%:%'"
         ).fetchall()
     symbols = {r["key"].split(":")[0] for r in rows}
+    if not symbols:
+        intel = _load_intel_raw()
+        symbols = {
+            k for k, v in (intel.get("symbols") or {}).items()
+            if isinstance(v, dict) and v.get("price") is not None
+        }
     return {"symbols": sorted(symbols)}
 
 
@@ -64,7 +139,27 @@ def get_position(symbol: Optional[str] = None):
             ).fetchall()
         status_rows = db.execute("SELECT key, value FROM bot_status").fetchall()
         bot = {r["key"]: r["value"] for r in status_rows}
-    return {"positions": [dict(r) for r in rows], "bot": bot}
+    positions = [dict(r) for r in rows]
+    if not positions and not bot:
+        intel = _load_intel_raw()
+        for sym_key, info in (intel.get("symbols") or {}).items():
+            if not isinstance(info, dict):
+                continue
+            if info.get("price") is not None:
+                bot[f"{sym_key}:current_price"] = str(info["price"])
+            if info.get("unrealized_pnl") is not None:
+                bot[f"{sym_key}:unrealized_pnl"] = str(info["unrealized_pnl"])
+            pos_side = info.get("position")
+            if pos_side in ("LONG", "SHORT") and (not symbol or sym_key == symbol.upper()):
+                positions.append({
+                    "id": sym_key,
+                    "symbol": sym_key,
+                    "direction": pos_side,
+                    "entry_price": info.get("entry_price") or info.get("price"),
+                    "leverage": int(info.get("leverage") or os.environ.get("MTF_MAX_LEVERAGE", "5")),
+                    "status": "OPEN",
+                })
+    return {"positions": positions, "bot": bot}
 
 
 @app.get("/api/trades")
@@ -89,6 +184,10 @@ def get_trades(
                 (limit, offset),
             ).fetchall()
             total = db.execute("SELECT COUNT(*) as cnt FROM trades WHERE status='CLOSED'").fetchone()["cnt"]
+    if total == 0:
+        mtf = _load_mtf_trades(symbol)
+        if mtf:
+            return {"trades": mtf[offset : offset + limit], "total": len(mtf)}
     return {"trades": [dict(r) for r in rows], "total": total}
 
 
@@ -116,7 +215,26 @@ def get_daily(symbol: Optional[str] = None, days: int = Query(30, ge=1, le=365))
                 FROM daily_pnl
                 GROUP BY date ORDER BY date DESC LIMIT ?
             """, (days,)).fetchall()
-    return {"daily": [dict(r) for r in rows]}
+    if rows:
+        return {"daily": [dict(r) for r in rows]}
+    mtf = _load_mtf_trades(symbol)
+    if not mtf:
+        return {"daily": []}
+    by_day: dict[str, dict] = {}
+    for t in mtf:
+        day = str(t.get("exit_time") or t.get("entry_time") or "")[:10]
+        if not day:
+            continue
+        cur = by_day.setdefault(day, {"date": day, "total_trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0})
+        cur["total_trades"] += 1
+        pnl = float(t.get("net_pnl") or 0.0)
+        cur["net_pnl"] = round(cur["net_pnl"] + pnl, 2)
+        if pnl > 0:
+            cur["wins"] += 1
+        else:
+            cur["losses"] += 1
+    daily_list = sorted(by_day.values(), key=lambda x: x["date"], reverse=True)[:days]
+    return {"daily": daily_list}
 
 
 @app.get("/api/stats")
@@ -151,8 +269,29 @@ def get_stats(symbol: Optional[str] = None):
         status_rows = db.execute("SELECT key, value FROM bot_status").fetchall()
         bot = {r["key"]: r["value"] for r in status_rows}
     result = dict(row)
+    result["pnl_unit"] = "USDT"
+    if result["total_trades"] == 0:
+        mtf = _load_mtf_trades(symbol)
+        if mtf:
+            pnls = [float(t["net_pnl"]) for t in mtf]
+            wins = sum(1 for p in pnls if p > 0)
+            result.update({
+                "total_trades": len(pnls),
+                "wins": wins,
+                "losses": len(pnls) - wins,
+                "total_pnl": round(sum(pnls), 2),
+                "total_fees": 0.0,
+                "avg_pnl": round(sum(pnls) / len(pnls), 2),
+                "best_trade": round(max(pnls), 2),
+                "worst_trade": round(min(pnls), 2),
+                "pnl_unit": "bps",
+            })
     if symbol:
         result["current_price"] = bot.get(f"{symbol}:current_price")
+        if result["current_price"] is None:
+            info = (_load_intel_raw().get("symbols") or {}).get(symbol.upper()) or {}
+            if info.get("price") is not None:
+                result["current_price"] = str(info["price"])
     result["balance"] = bot.get("balance")
     return result
 

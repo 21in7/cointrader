@@ -24,6 +24,8 @@ class BinanceFuturesClient:
         )
         self._qty_precision: int | None = None
         self._price_precision: int | None = None
+        self._tick_size: float | None = None
+        self._min_notional: float | None = None
         self._api_lock = threading.Lock()  # requests.Session 스레드 안전성 보장
 
     MIN_NOTIONAL = 5.0  # 바이낸스 선물 최소 명목금액 (USDT)
@@ -60,13 +62,46 @@ class BinanceFuturesClient:
                 if s["symbol"] == self.symbol:
                     self._qty_precision = s.get("quantityPrecision", 1)
                     self._price_precision = s.get("pricePrecision", 2)
+                    mn = self.MIN_NOTIONAL
+                    ts = 10 ** (-self._price_precision)
+                    for f in s.get("filters", []):
+                        ft = f.get("filterType")
+                        if ft == "MIN_NOTIONAL" and f.get("notional"):
+                            try:
+                                mn = float(f["notional"])
+                            except (TypeError, ValueError):
+                                pass
+                        elif ft == "PRICE_FILTER" and f.get("tickSize"):
+                            try:
+                                parsed_ts = float(f["tickSize"])
+                                if parsed_ts > 0:
+                                    ts = parsed_ts
+                            except (TypeError, ValueError):
+                                pass
+                    self._min_notional = mn
+                    self._tick_size = ts
                     logger.info(
-                        f"[{self.symbol}] 정밀도 로드: qty={self._qty_precision}, price={self._price_precision}"
+                        f"[{self.symbol}] 정밀도 로드: qty={self._qty_precision}, "
+                        f"price={self._price_precision}, tick={self._tick_size}, min_notional={self._min_notional}"
                     )
                     return
             logger.warning(f"[{self.symbol}] exchange info에서 심볼 미발견, 기본 정밀도 사용")
         self._qty_precision = 1
         self._price_precision = 2
+        self._tick_size = 0.01
+        self._min_notional = self.MIN_NOTIONAL
+
+    @property
+    def tick_size(self) -> float:
+        if self._tick_size is None:
+            self._load_symbol_precision()
+        return self._tick_size
+
+    @property
+    def min_notional(self) -> float:
+        if self._min_notional is None:
+            self._load_symbol_precision()
+        return self._min_notional
 
     @property
     def qty_precision(self) -> int:
@@ -87,7 +122,11 @@ class BinanceFuturesClient:
         return math.floor(qty * factor) / factor
 
     def _round_price(self, price: float) -> float:
-        """심볼의 pricePrecision에 맞춰 가격을 반올림한다."""
+        """심볼의 PRICE_FILTER.tickSize와 pricePrecision에 정확히 맞춰 반올림한다."""
+        ts = self.tick_size
+        if ts and ts > 0:
+            snapped = round(price / ts) * ts
+            return round(snapped, self.price_precision)
         return round(price, self.price_precision)
 
     def calculate_quantity(self, balance: float, price: float, leverage: int, margin_ratio: float) -> float:

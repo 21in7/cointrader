@@ -11,17 +11,20 @@ from src.logger_setup import setup_logger
 
 load_dotenv()
 
-_DEFAULT_SYMBOLS = "LINK/USDT:USDT,AVAX/USDT:USDT,SOL/USDT:USDT,DOGE/USDT:USDT,XRP/USDT:USDT"
+_DEFAULT_SYMBOLS = (
+    "LINK/USDT:USDT,AVAX/USDT:USDT,DOGE/USDT:USDT,XRP/USDT:USDT,ETH/USDT:USDT,"
+    "SUI/USDT:USDT,ARB/USDT:USDT,OP/USDT:USDT,UNI/USDT:USDT,LTC/USDT:USDT"
+)
 
 
 async def _news_refresh_loop(gate: DecisionGate, symbols: list[str]):
-    """4시간 주기로 GPT 뉴스 요약을 갱신한다."""
+    """2시간 주기 또는 Binance CMS 긴급 공지 감지 시 즉시 GPT 뉴스 요약을 갱신한다."""
     while True:
         try:
             await gate.refresh_news_if_due(symbols)
         except Exception as e:
             logger.warning(f"[NewsLoop] 갱신 실패 (무시): {e}")
-        await asyncio.sleep(1800)  # 30분마다 TTL 체크 (실제 API 호출은 4시간마다)
+        await asyncio.sleep(60)  # 1분마다 로컬 CMS 파일 mtime 및 2시간 TTL 체크 (API 비용 0)
 
 
 async def main():
@@ -33,7 +36,7 @@ async def main():
         raw = os.getenv("MTF_SYMBOLS", _DEFAULT_SYMBOLS)
         symbols = [s.strip() for s in raw.split(",") if s.strip()]
 
-    max_positions = int(os.getenv("MTF_MAX_POSITIONS", "3"))
+    max_positions = int(os.getenv("MTF_MAX_POSITIONS", "4"))
     gate = DecisionGate()
     bots: list[MTFPullbackBot] = []
 

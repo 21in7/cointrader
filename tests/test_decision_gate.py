@@ -83,3 +83,28 @@ async def test_decision_gate_calls_typesafe_jev_and_updates_intel(tmp_path, monk
     assert body["btc_4h_trend"] == "LONG_ALLOWED"
     assert body["symbols"]["LINKUSDT"]["jev"]["verdict"] == "PAUSE"
     assert body["symbols"]["LINKUSDT"]["funding_rate"] == pytest.approx(0.0001)
+
+
+def test_detect_urgent_binance_cms(tmp_path):
+    from datetime import datetime, timezone
+    from src.decision_gate import detect_urgent_binance_cms
+
+    now = datetime(2026, 12, 6, 9, 0, 0, tzinfo=timezone.utc)
+    cms_dir = tmp_path / "raw" / "binance_cms" / "2026-12-06"
+    cms_dir.mkdir(parents=True)
+    ws_file = cms_dir / "ws.ndjson"
+    ws_file.write_text(
+        json.dumps({"first_seen_at": "2026-12-06T08:50:00Z", "fields": {"title": "Earn 5% APR on Simple Earn Promo"}}) + "\n"
+        + json.dumps({"first_seen_at": "2026-12-06T08:55:00Z", "fields": {"title": "Binance Will Delist XYZ and Update XRP Margin Tiers"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    since_before = datetime(2026, 12, 6, 8, 45, 0, tzinfo=timezone.utc).timestamp()
+    hit, newest, title = detect_urgent_binance_cms(["XRP/USDT:USDT"], since_ts=since_before, collector_root=tmp_path, now_utc=now)
+    assert hit is True
+    assert "Delist" in title or "XRP" in title
+    assert newest > since_before
+
+    # 같은 timestamp 이후로는 재트리거되지 않음
+    hit2, _, _ = detect_urgent_binance_cms(["XRP/USDT:USDT"], since_ts=newest, collector_root=tmp_path, now_utc=now)
+    assert hit2 is False

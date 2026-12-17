@@ -25,7 +25,18 @@ const fmtTime = (iso) => {
     : iso;
   const d = new Date(normalized);
   if (Number.isNaN(d.getTime())) return "—";
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return d.toLocaleTimeString("ko-KR", {
+    timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+};
+const fmtKstDateTime = (iso) => {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString("ko-KR", {
+    timeZone: "Asia/Seoul",
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+  }) + " KST";
 };
 const fmtDate = (s) => (s ? s.slice(5, 10).replace("-", "/") : "—");
 const pnlColor = (v) => (v > 0 ? "#34d399" : v < 0 ? "#f87171" : "rgba(255,255,255,0.5)");
@@ -527,9 +538,9 @@ export default function App() {
               display: "grid", gridTemplateColumns: "repeat(4,1fr)",
               gap: 10, marginBottom: 24,
             }}>
-              <StatCard icon="💰" label="총 수익" value={pnlSign(stats.total_pnl)} sub="USDT" accent="rgba(52,211,153,0.4)" />
+              <StatCard icon="💰" label="총 수익" value={pnlSign(stats.total_pnl)} sub={stats.pnl_unit || "USDT"} accent="rgba(52,211,153,0.4)" />
               <StatCard icon="📊" label="승률" value={`${winRate}%`} sub={`${stats.wins}W / ${stats.losses}L`} accent="rgba(129,140,248,0.4)" />
-              <StatCard icon="⚡" label="총 거래" value={stats.total_trades} sub={`평균 ${fmt(stats.avg_pnl)} USDT`} accent="rgba(251,191,36,0.3)" />
+              <StatCard icon="⚡" label="총 거래" value={stats.total_trades} sub={`평균 ${fmt(stats.avg_pnl)} ${stats.pnl_unit || "USDT"}`} accent="rgba(251,191,36,0.3)" />
               <StatCard icon="🎯" label="베스트" value={pnlSign(stats.best_trade)} sub={`최저 ${fmt(stats.worst_trade)}`} accent="rgba(99,102,241,0.3)" />
             </div>
 
@@ -544,6 +555,9 @@ export default function App() {
                     Market Intel &amp; TypeSafe Jev Gate
                   </div>
                   <div style={{ fontSize: 11, fontFamily: S.mono, color: S.text3 }}>
+                    {intel.updated_at && (
+                      <span style={{ marginRight: 10 }}>{fmtKstDateTime(intel.updated_at)}</span>
+                    )}
                     BTC 4h: <span style={{ color: intel.btc_4h_trend === "LONG_ALLOWED" ? S.green : intel.btc_4h_trend === "SHORT_ALLOWED" ? "#f87171" : "#fbbf24" }}>{intel.btc_4h_trend || "WAIT"}</span>
                   </div>
                 </div>
@@ -793,7 +807,7 @@ export default function App() {
         }}>
           <span style={{ fontSize: 10, color: "rgba(255,255,255,0.12)", fontFamily: S.mono }}>
             {lastUpdate
-              ? `Synced: ${lastUpdate.toLocaleTimeString("ko-KR")} · 15s polling`
+              ? `Synced: ${lastUpdate.toLocaleTimeString("ko-KR", { timeZone: "Asia/Seoul", hour12: false })} KST · 15s polling`
               : "API 연결 대기 중…"}
           </span>
           <button

@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -21,31 +22,39 @@ import httpx
 from loguru import logger
 
 INTEL_PATH = Path(os.getenv("MARKET_INTEL_PATH", "data/market_intel.json"))
+LAB_COLLECTOR_ROOT = Path(os.getenv("LAB_COLLECTOR_ROOT", str(Path.home() / "lab-forward" / "collector")))
 TYPESAFE_API_URL = "https://api.typesafe.ai/v1/systemone"
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 
 # ── TypeSafe Jev 질문 정의 & Truth Table 임계값 (한 곳에서 관리) ──────────
 ADVERSE_BLOCK_THRESHOLD = 0.70    # Noul >= 0.70 → PAUSE
-ADVERSE_CAUTION_THRESHOLD = 0.30  # 0.30 <= Noul < 0.70 → CAUTION
+ADVERSE_CAUTION_THRESHOLD = 0.35  # 0.35 <= Noul < 0.70 → CAUTION
+CAUTION_SIZE_MULT = 0.60          # CAUTION 시 동적 사이징 리스크 배수
 
 TYPESAFE_QUESTIONS = {
     "adverse_coin_event": {
         "type": "noul",
         "instructions": (
-            "Does the state report a concrete, acute negative event specific to the target "
-            "cryptocurrency (such as a protocol hack, exploit, exchange delisting, major regulatory "
-            "enforcement action, network halt, or sudden large token unlock)?"
+            "Does the state report a concrete, acute catalyst specific to the target cryptocurrency "
+            "that DIRECTLY OPPOSES the Proposed Side? "
+            "If Proposed Side is LONG: acute negative catalysts (hack, exploit, delisting, network halt, "
+            "major regulatory enforcement, or imminent large token unlock). "
+            "If Proposed Side is SHORT: acute bullish short-squeeze catalysts (major tier-1 exchange listing, "
+            "spot ETF approval, surprise mega-partnership, or token burn/buyback shock). "
+            "IMPORTANT: Negative coin news does NOT oppose a SHORT trade, and routine price moves do NOT count."
         ),
     },
     "macro_shock_risk": {
         "type": "choice",
         "instructions": (
-            "What is the immediate macroeconomic or crypto-wide event shock risk described in the state?"
+            "Is there an ACTIVE systemic crypto/financial crisis underway in the state? "
+            "NOTE: Routine scheduled macro releases (FOMC, CPI, JOLTS, NFP) and Fear & Greed index readings "
+            "(even Extreme Fear like 10-20) are NOT systemic crises and must be classified as LOW."
         ),
         "criteria": {
-            "LOW": "Routine market conditions with no major imminent macro release or systemic shock.",
-            "ELEVATED": "Notable scheduled macro event (e.g. FOMC, CPI) or moderate volatility warning.",
-            "EXTREME": "Active systemic crisis, exchange insolvency, flash crash, or major shock underway.",
+            "LOW": "Normal market, routine FOMC/CPI/JOLTS releases, or Fear & Greed sentiment readings without a systemic breakdown.",
+            "ELEVATED": "Unscheduled emergency central bank intervention, major regulatory ban announcement, or localized exchange outage.",
+            "EXTREME": "Active systemic crisis underway: major exchange insolvency/withdrawal halt, USDT/USDC depeg (>1%), or market-wide flash crash.",
         },
     },
     "sentiment_bias": {
@@ -68,6 +77,7 @@ class GateVerdict:
     adverse_prob: Optional[float] = None
     macro_risk: str = "UNKNOWN"
     sentiment: str = "NEUTRAL"
+    size_multiplier: float = 1.0  # 동적 사이징 리스크 배수 (ALLOW=1.0, CAUTION=0.6, PAUSE=0.0; shadow시 1.0)
     reason: str = ""
     evaluated_at: str = ""
 
@@ -84,20 +94,25 @@ def evaluate_truth_table(
         return GateVerdict(
             verdict="ALLOW", allow_trade=True, shadow_mode=shadow_mode,
             adverse_prob=None, macro_risk=macro_risk, sentiment=sentiment,
+            size_multiplier=1.0,
             reason="jev_disabled_or_unavailable", evaluated_at=now_iso,
         )
 
     if adverse_prob >= ADVERSE_BLOCK_THRESHOLD or macro_risk == "EXTREME":
         verdict = "PAUSE"
-        reason = f"adverse={adverse_prob:.2f}, macro={macro_risk}"
+        raw_mult = 0.0
+        reason = f"opposing={adverse_prob:.2f}, crisis={macro_risk}"
     elif adverse_prob >= ADVERSE_CAUTION_THRESHOLD or macro_risk == "ELEVATED":
         verdict = "CAUTION"
-        reason = f"adverse={adverse_prob:.2f}, macro={macro_risk}"
+        raw_mult = CAUTION_SIZE_MULT
+        reason = f"opposing={adverse_prob:.2f}, crisis={macro_risk}"
     else:
         verdict = "ALLOW"
-        reason = f"adverse={adverse_prob:.2f}, macro={macro_risk}"
+        raw_mult = 1.0
+        reason = f"opposing={adverse_prob:.2f}, crisis={macro_risk}"
 
     allow_trade = True if shadow_mode else (verdict != "PAUSE")
+    size_mult = 1.0 if shadow_mode else raw_mult
     return GateVerdict(
         verdict=verdict,
         allow_trade=allow_trade,
@@ -105,6 +120,7 @@ def evaluate_truth_table(
         adverse_prob=round(adverse_prob, 4),
         macro_risk=macro_risk,
         sentiment=sentiment,
+        size_multiplier=size_mult,
         reason=reason,
         evaluated_at=now_iso,
     )
@@ -156,39 +172,283 @@ class MarketIntelStore:
         return self._data
 
 
-class DecisionGate:
-    """GPT(4h 뉴스 요약) + TypeSafe Jev(Pre-trade System One 판단) 통합 게이트."""
+def load_lab_collector_context(
+    symbols: list[str],
+    collector_root: Optional[Path] = None,
+    now_utc: Optional[datetime] = None,
+) -> str:
+    """~/lab-forward/collector/의 최근 48시간 1차 소스(FNG, Binance CMS, Fed/SEC RSS, FOMC/BLS, GDELT)를 요약 텍스트로 읽는다."""
+    root = collector_root or LAB_COLLECTOR_ROOT
+    if not root.exists():
+        return ""
 
-    NEWS_TTL_SEC = 4 * 3600  # 4시간 캐시
+    now = now_utc or datetime.now(timezone.utc)
+    cutoff_past = now - timedelta(hours=48)
+    cutoff_future = now + timedelta(hours=48)
+    dates = [(now - timedelta(days=d)).strftime("%Y-%m-%d") for d in (0, 1)]
+    tickers = {s.split(":")[0].replace("/USDT", "").replace("USDT", "").upper() for s in symbols}
+    tickers.add("BTC")
+
+    sections: list[str] = []
+
+    def _parse_iso(val: object) -> Optional[datetime]:
+        if not val or not isinstance(val, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+    # 1. Crypto Fear & Greed Index
+    raw_dir = root / "raw"
+    for d in dates:
+        fng_dir = raw_dir / "fng" / d
+        if fng_dir.exists():
+            files = sorted(fng_dir.glob("*.ndjson"))
+            if files:
+                try:
+                    lines = [ln for ln in files[-1].read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                    if lines:
+                        obj = json.loads(lines[-1])
+                        series = (obj.get("series") or {}).get("fng") or []
+                        if series:
+                            ts, val = series[-1]
+                            sections.append(f"- Fear & Greed Index (alternative.me): {val} ({ts[:10]})")
+                            break
+                except Exception:
+                    pass
+
+    # 2. Binance CMS official announcements
+    cms_titles: list[str] = []
+    seen_cms: set[str] = set()
+    for d in dates:
+        cms_dir = raw_dir / "binance_cms" / d
+        if not cms_dir.exists():
+            continue
+        for f in sorted(cms_dir.glob("*.ndjson")):
+            try:
+                for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not ln.strip():
+                        continue
+                    obj = json.loads(ln)
+                    fields = obj.get("fields") or {}
+                    title = str(fields.get("title") or "").strip()
+                    if title and title not in seen_cms:
+                        seen_cms.add(title)
+                        cat = fields.get("catalogName") or "Notice"
+                        cms_titles.append(f"[{cat}] {title}")
+            except Exception:
+                continue
+    if cms_titles:
+        sections.append("- Binance Official CMS (last 48h):\n  " + "\n  ".join(cms_titles[-8:]))
+
+    # 3. Fed RSS & SEC RSS
+    for src_name, label in (("fed_rss", "Federal Reserve RSS"), ("sec_rss", "SEC RSS")):
+        items_out: list[str] = []
+        seen_t: set[str] = set()
+        for d in dates:
+            sdir = raw_dir / src_name / d
+            if not sdir.exists():
+                continue
+            for f in sorted(sdir.glob("*.ndjson")):
+                try:
+                    lines = [ln for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                    if not lines:
+                        continue
+                    obj = json.loads(lines[-1])
+                    for it in obj.get("items") or []:
+                        title = str(it.get("title") or "").strip()
+                        pub = _parse_iso(it.get("published_at_src"))
+                        if not title or title in seen_t:
+                            continue
+                        if pub and pub < cutoff_past:
+                            continue
+                        seen_t.add(title)
+                        dt_s = pub.strftime("%Y-%m-%d") if pub else d
+                        items_out.append(f"[{dt_s}] {title}")
+                except Exception:
+                    continue
+        if items_out:
+            sections.append(f"- {label} (last 48h):\n  " + "\n  ".join(items_out[:5]))
+
+    # 4. clean/events.parquet (FOMC/BLS schedule + symbol-matched GDELT GKG)
+    events_pq = root / "clean" / "events.parquet"
+    if events_pq.exists():
+        try:
+            import pandas as pd
+            df = pd.read_parquet(
+                events_pq,
+                columns=["source", "title", "published_at_src", "scheduled_at", "symbols"],
+            )
+            sched_lines: list[str] = []
+            for _, row in df[df["source"].isin(["fomc_calendar", "bls_ics"])].iterrows():
+                dt = _parse_iso(row.get("scheduled_at")) or _parse_iso(row.get("published_at_src"))
+                if dt and cutoff_past <= dt <= cutoff_future:
+                    sched_lines.append(f"[{row['source']} {dt.strftime('%Y-%m-%d %H:%M UTC')}] {row['title']}")
+            if sched_lines:
+                sections.append("- Official FOMC/BLS Schedule (±48h):\n  " + "\n  ".join(dict.fromkeys(sched_lines[:6])))
+
+            gdelt_lines: list[str] = []
+            gdelt_df = df[df["source"] == "gdelt_gkg"]
+            for _, row in gdelt_df.tail(2500).iterrows():
+                sym_str = str(row.get("symbols") or "")
+                row_syms = {x.strip().upper() for x in sym_str.split(",") if x.strip()}
+                if not (row_syms & tickers):
+                    continue
+                pub = _parse_iso(row.get("published_at_src"))
+                if pub and pub < cutoff_past:
+                    continue
+                title = str(row.get("title") or "").strip()
+                if title:
+                    gdelt_lines.append(f"[{','.join(sorted(row_syms & tickers))}] {title}")
+            if gdelt_lines:
+                uniq = list(dict.fromkeys(reversed(gdelt_lines)))[:10]
+                sections.append("- GDELT GKG Crypto Headlines (last 48h):\n  " + "\n  ".join(uniq))
+        except Exception as e:
+            logger.debug(f"[DecisionGate] events.parquet 읽기 스킵: {e}")
+
+    return "\n".join(sections)
+
+
+_URGENT_CMS_KEYWORDS = (
+    "delist", "removal", "suspend", "halt", "hack", "exploit",
+    "will list", "new listing", "maintenance", "leverage", "margin",
+    "emergency", "depeg", "insolvency",
+)
+
+
+def detect_urgent_binance_cms(
+    symbols: list[str],
+    since_ts: float,
+    collector_root: Optional[Path] = None,
+    now_utc: Optional[datetime] = None,
+) -> tuple[bool, float, str]:
+    """
+    ~/lab-forward/collector/raw/binance_cms/{today}/ws.ndjson에서
+    since_ts 이후 도착한 긴급 공지(상폐·상장·중단·점검 또는 대상 심볼 언급)를 감지한다.
+    Returns: (is_urgent, latest_seen_ts, matched_title)
+    """
+    root = collector_root or LAB_COLLECTOR_ROOT
+    now = now_utc or datetime.now(timezone.utc)
+    today_dir = root / "raw" / "binance_cms" / now.strftime("%Y-%m-%d")
+    if not today_dir.exists():
+        return False, since_ts, ""
+
+    files = sorted(today_dir.glob("*.ndjson"))
+    if not files:
+        return False, since_ts, ""
+
+    # 빠른 mtime 체크: 파일 자체가 변경되지 않았으면 즉시 반환
+    try:
+        latest_mtime = max(f.stat().st_mtime for f in files)
+    except OSError:
+        return False, since_ts, ""
+    if since_ts > 0 and latest_mtime <= since_ts:
+        return False, since_ts, ""
+
+    tickers = {s.split(":")[0].replace("/USDT", "").replace("USDT", "").upper() for s in symbols}
+    tickers.add("BTC")
+
+    newest_ts = since_ts
+    urgent_title = ""
+    for f in files:
+        try:
+            for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not ln.strip():
+                    continue
+                obj = json.loads(ln)
+                seen_iso = obj.get("first_seen_at")
+                if not seen_iso:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(seen_iso).replace("Z", "+00:00"))
+                    ts = dt.timestamp()
+                except ValueError:
+                    continue
+                if ts <= since_ts:
+                    continue
+                if ts > newest_ts:
+                    newest_ts = ts
+                title = str((obj.get("fields") or {}).get("title") or "").strip()
+                low = title.lower()
+                hit_kw = any(k in low for k in _URGENT_CMS_KEYWORDS)
+                hit_sym = any(re.search(rf"\b{re.escape(t)}\b", title.upper()) for t in tickers)
+                if title and (hit_kw or hit_sym):
+                    urgent_title = title
+        except Exception:
+            continue
+
+    return bool(urgent_title), max(newest_ts, latest_mtime), urgent_title
+
+
+class DecisionGate:
+    """GPT(2h + CMS 즉시 트리거 뉴스 요약) + TypeSafe Jev(Pre-trade System One 판단) 통합 게이트."""
+
+    NEWS_TTL_SEC = int(os.getenv("NEWS_REFRESH_TTL_SEC", str(2 * 3600)))  # 기본 2시간 캐시
+    URGENT_COOLDOWN_SEC = 300  # 긴급 CMS 트리거 최소 간격 5분
 
     def __init__(self, store: Optional[MarketIntelStore] = None):
         self.store = store or MarketIntelStore()
         self.openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-        self.openai_model = os.getenv("OPENAI_INTEL_MODEL", "gpt-4.1-mini")
+        self.openai_model = os.getenv("OPENAI_INTEL_MODEL", "gpt-6.1-terra")
         self.typesafe_key = os.getenv("TYPESAFE_API_KEY", "").strip()
         self.typesafe_model = os.getenv("TYPESAFE_MODEL", "jev-latest")
         self.shadow_mode = os.getenv("DECISION_GATE_SHADOW", "true").lower() in ("true", "1", "yes")
         self._last_news_ts: float = 0.0
+        self._last_cms_seen_ts: float = time.time()
         self._news_cache: dict[str, str] = {}
         self._macro_summary: str = ""
 
-    async def refresh_news_if_due(self, symbols: list[str]) -> None:
-        """4시간 주기로 GPT API에서 매크로·심볼별 최신 뉴스 요약을 갱신한다."""
+    async def refresh_news_if_due(self, symbols: list[str], force: bool = False) -> None:
+        """2시간 주기 또는 Binance CMS 긴급 공지 감지 시 GPT API에서 최신 뉴스 요약을 갱신한다."""
         if not self.openai_key:
             return
         now = time.monotonic()
-        if self._last_news_ts > 0 and (now - self._last_news_ts) < self.NEWS_TTL_SEC:
-            return
+        urgent_hit = False
+        urgent_title = ""
+        if not force and self._last_news_ts > 0 and (now - self._last_news_ts) < self.NEWS_TTL_SEC:
+            urgent_hit, new_cms_ts, urgent_title = detect_urgent_binance_cms(
+                symbols, self._last_cms_seen_ts
+            )
+            self._last_cms_seen_ts = new_cms_ts
+            if not urgent_hit or (now - self._last_news_ts) < self.URGENT_COOLDOWN_SEC:
+                return
+            logger.info(f"[DecisionGate] Binance CMS 긴급 공지 감지 → 즉시 뉴스 갱신: {urgent_title[:100]}")
 
         clean_syms = [s.split(":")[0].replace("/", "").upper() for s in symbols]
+        if "BTCUSDT" not in clean_syms:
+            clean_syms = ["BTCUSDT"] + clean_syms
+        now_kst = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
+        local_ctx = load_lab_collector_context(clean_syms)
+        collector_block = (
+            f"\n\nVERIFIED LOCAL COLLECTOR FEED (primary sources collected in real time — prioritize these):\n"
+            f"{local_ctx}\n"
+            if local_ctx
+            else ""
+        )
         prompt = (
-            f"Summarize the latest 24h crypto macro news (FOMC, CPI, ETF flows, exchange incidents) "
-            f"and any acute coin-specific catalysts or negative events for: {', '.join(clean_syms)}. "
-            f"Return ONLY valid JSON with keys 'macro' (string, max 2 sentences) and "
+            f"Current time is {now_kst} (Korea Standard Time, UTC+9). "
+            f"Use BOTH the verified local collector feed below AND web search to verify actual news "
+            f"published within the last 48 hours. "
+            f"STRICT ANTI-HALLUCINATION RULES: "
+            f"(1) Report ONLY facts directly observed in the local collector feed or web search results. "
+            f"(2) NEVER invent, extrapolate, or guess FOMC rate decisions, CPI numbers, ETF flows, hacks, or dates. "
+            f"(3) Every reported event MUST include the source name in parentheses, e.g., (Binance CMS), (Fed RSS), (SEC), (GDELT), (Reuters), (CoinDesk). "
+            f"(4) Ignore routine price or percentage moves and older historical incidents. "
+            f"Focus strictly on concrete catalysts or acute risks: FOMC/CPI/macro releases, Fear & Greed extremes, "
+            f"BTC ETF flows, exchange incidents/announcements, hacks, regulatory actions, delistings, major token unlocks, "
+            f"or protocol upgrades for: {', '.join(clean_syms)}. "
+            f"If no verified macro event exists in the last 48h, summarize only the verified Fear & Greed index if present, "
+            f"otherwise write '최근 48시간 주요 거시 이벤트 없음' for 'macro'. "
+            f"If no verified coin-specific event exists in the last 48h, write '특이 이슈/악재 없음'. "
+            f"Write all dates and times in KST (한국 시간). "
+            f"Return ONLY valid JSON with keys 'macro' (Korean, max 2 sentences) and "
             f"'symbols' (object mapping each symbol to a 1-2 sentence Korean summary)."
+            f"{collector_block}"
         )
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
+            async with httpx.AsyncClient(timeout=45.0) as client:
                 resp = await client.post(
                     OPENAI_RESPONSES_URL,
                     headers={
@@ -206,12 +466,13 @@ class DecisionGate:
             text = self._extract_openai_text(body)
             parsed = self._parse_json_block(text)
             if parsed:
-                self._macro_summary = str(parsed.get("macro", ""))
+                self._macro_summary = self._clean_summary(str(parsed.get("macro", "")))
                 sym_map = parsed.get("symbols", {})
                 if isinstance(sym_map, dict):
                     for k, v in sym_map.items():
-                        self._news_cache[k.upper()] = str(v)
-                        self.store.update_symbol(k, {"news_summary": str(v)})
+                        cleaned = self._clean_summary(str(v))
+                        self._news_cache[k.upper()] = cleaned
+                        self.store.update_symbol(k, {"news_summary": cleaned})
                 self.store.update_global(
                     btc_4h_trend=self.store.snapshot().get("btc_4h_trend", "WAIT"),
                     global_macro_summary=self._macro_summary,
@@ -231,6 +492,13 @@ class DecisionGate:
                 if content.get("type") in ("output_text", "text") and content.get("text"):
                     parts.append(content["text"])
         return "\n".join(parts)
+
+    @staticmethod
+    def _clean_summary(text: str) -> str:
+        """OpenAI web_search가 덧붙이는 ([domain](https://...)) 마크다운 링크를 제거한다."""
+        text = re.sub(r"\s*\(\[[^\]]+\]\(https?://[^)]+\)\)", "", text)
+        text = re.sub(r"\s*\[[^\]]+\]\(https?://[^)]+\)", "", text)
+        return text.strip()
 
     @staticmethod
     def _parse_json_block(text: str) -> Optional[dict]:

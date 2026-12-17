@@ -1,7 +1,80 @@
 services:
+  mtf-bot:
+    image: git.gihyeon.com/gihyeon/cointrader:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mtf-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Seoul
+      - PYTHONUNBUFFERED=1
+      - MARKET_INTEL_PATH=/app/data/market_intel.json
+      - LAB_COLLECTOR_ROOT=/app/collector
+    volumes:
+      - ./logs:/app/logs
+      - ./data:/app/data
+      - ./reports:/app/reports
+      # 호스트/LXC에 lab-forward 수집기(또는 NFS 마운트)가 있으면 .env에 LAB_COLLECTOR_HOST_DIR 지정
+      - ${LAB_COLLECTOR_HOST_DIR:-./data/.collector_empty}:/app/collector:ro
+    entrypoint: ["python", "main_mtf.py"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  dashboard-api:
+    image: git.gihyeon.com/gihyeon/cointrader-dashboard-api:latest
+    build:
+      context: ./dashboard/api
+      dockerfile: Dockerfile
+    container_name: dashboard-api
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Seoul
+      - PYTHONUNBUFFERED=1
+      - LOG_DIR=/app/logs
+      - DB_PATH=/app/data/dashboard.db
+      - MARKET_INTEL_PATH=/app/mtf-data/market_intel.json
+      - MTF_TRADE_DIR=/app/mtf-data/trade_history
+      - POLL_INTERVAL=5
+    volumes:
+      - ./logs:/app/logs:ro
+      - ./data:/app/mtf-data:ro
+      - dashboard-data:/app/data
+    depends_on:
+      - mtf-bot
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  dashboard-ui:
+    image: git.gihyeon.com/gihyeon/cointrader-dashboard-ui:latest
+    build:
+      context: ./dashboard/ui
+      dockerfile: Dockerfile
+    container_name: dashboard-ui
+    restart: unless-stopped
+    ports:
+      - "8080:3000"
+    depends_on:
+      - dashboard-api
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── 레거시 서비스 (기본 `docker compose up -d`에서 제외, 필요 시 `--profile legacy`) ──
   cointrader:
     image: git.gihyeon.com/gihyeon/cointrader:latest
     container_name: cointrader
+    profiles: ["legacy"]
     restart: unless-stopped
     env_file:
       - .env
@@ -17,63 +90,10 @@ services:
         max-size: "10m"
         max-file: "5"
 
-  dashboard-api:
-    image: git.gihyeon.com/gihyeon/cointrader-dashboard-api:latest
-    container_name: dashboard-api
-    restart: unless-stopped
-    environment:
-      - TZ=Asia/Seoul
-      - PYTHONUNBUFFERED=1
-      - LOG_DIR=/app/logs
-      - DB_PATH=/app/data/dashboard.db
-      - POLL_INTERVAL=5
-    volumes:
-      - ./logs:/app/logs:ro
-      - dashboard-data:/app/data
-    depends_on:
-      - cointrader
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  dashboard-ui:
-    image: git.gihyeon.com/gihyeon/cointrader-dashboard-ui:latest
-    container_name: dashboard-ui
-    restart: unless-stopped
-    ports:
-      - "8080:3000"
-    depends_on:
-      - dashboard-api
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  mtf-bot:
-    image: git.gihyeon.com/gihyeon/cointrader:latest
-    container_name: mtf-bot
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      - TZ=Asia/Seoul
-      - PYTHONUNBUFFERED=1
-    volumes:
-      - ./logs:/app/logs
-      - ./data:/app/data
-    entrypoint: ["python", "main_mtf.py"]
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "5"
-
   ls-ratio-collector:
     image: git.gihyeon.com/gihyeon/cointrader:latest
     container_name: ls-ratio-collector
+    profiles: ["legacy"]
     restart: unless-stopped
     environment:
       - TZ=Asia/Seoul
