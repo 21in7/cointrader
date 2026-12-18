@@ -70,6 +70,23 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  micro-collector:
+    image: git.gihyeon.com/gihyeon/cointrader:latest
+    container_name: micro-collector
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Seoul
+      - PYTHONUNBUFFERED=1
+      - MICROSTRUCTURE_DIR=/app/data/microstructure
+    volumes:
+      - ${MICROSTRUCTURE_HOST_DIR:-./data/microstructure}:/app/data/microstructure
+    entrypoint: ["python", "scripts/collect_microstructure.py"]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "3"
+
   # ── 레거시 서비스 (기본 `docker compose up -d`에서 제외, 필요 시 `--profile legacy`) ──
   cointrader:
     image: git.gihyeon.com/gihyeon/cointrader:latest
@@ -99,7 +116,7 @@ services:
       - TZ=Asia/Seoul
       - PYTHONUNBUFFERED=1
     volumes:
-      - ./data:/app/data
+      - ${MICROSTRUCTURE_HOST_DIR:-./data/microstructure}:/app/data/microstructure
     entrypoint: ["sh", "scripts/collect_ls_ratio_loop.sh"]
     logging:
       driver: "json-file"

@@ -52,7 +52,7 @@ pipeline {
                     } else {
                         // MTF 봇 관련 코드/의존성 변경 감지 (mtf_bot, decision_gate, exchange, main_mtf 등)
                         def mtfFiles = changes.split('\n').findAll {
-                            it =~ /^(src\/(mtf_bot|decision_gate|exchange|config|notifier|logger_setup)\.py|main_mtf\.py|scripts\/(claude_postmortem|monthly_symbol_scanner)\.py|requirements\.txt|Dockerfile)/
+                            it =~ /^(src\/(mtf_bot|decision_gate|exchange|config|notifier|logger_setup)\.py|main_mtf\.py|scripts\/(claude_postmortem|monthly_symbol_scanner|collect_microstructure)\.py|requirements\.txt|Dockerfile)/
                         }
                         env.MTF_CHANGED = mtfFiles.size() > 0 ? 'true' : 'false'
                         env.DASH_API_CHANGED = (changes =~ /(?m)^dashboard\/api\//).find() ? 'true' : 'false'
@@ -124,7 +124,10 @@ pipeline {
 
                     // 변경된 서비스만 pull & recreate (레거시 cointrader/ls-ratio-collector는 제외)
                     def services = []
-                    if (env.MTF_CHANGED == 'true') services.add('mtf-bot')
+                    if (env.MTF_CHANGED == 'true') {
+                        services.add('mtf-bot')
+                        services.add('micro-collector')
+                    }
                     if (env.DASH_API_CHANGED == 'true') services.add('dashboard-api')
                     if (env.DASH_UI_CHANGED == 'true') services.add('dashboard-ui')
 

@@ -21,4 +21,5 @@ dashboard/ui/dist/
 data/market_intel.json
 data/dashboard.db*
 data/trade_history/
+data/microstructure/
 reports/
