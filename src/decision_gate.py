@@ -9,6 +9,7 @@ Market Intel & Pre-Trade Decision Gate
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -172,6 +173,26 @@ class MarketIntelStore:
         return self._data
 
 
+def _iter_ndjson_files(directory: Path) -> list[Path]:
+    """디렉토리 내 .ndjson 및 .ndjson.gz 파일을 반환한다 (macOS ._* 메타파일 제외)."""
+    if not directory.exists():
+        return []
+    files = [
+        p for p in sorted(directory.iterdir())
+        if p.is_file()
+        and not p.name.startswith("._")
+        and (p.name.endswith(".ndjson") or p.name.endswith(".ndjson.gz"))
+    ]
+    return files
+
+
+def _read_ndjson_lines(path: Path) -> list[str]:
+    if path.name.endswith(".gz"):
+        with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as f:
+            return [ln for ln in f.read().splitlines() if ln.strip()]
+    return [ln for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+
+
 def load_lab_collector_context(
     symbols: list[str],
     collector_root: Optional[Path] = None,
@@ -203,34 +224,27 @@ def load_lab_collector_context(
     # 1. Crypto Fear & Greed Index
     raw_dir = root / "raw"
     for d in dates:
-        fng_dir = raw_dir / "fng" / d
-        if fng_dir.exists():
-            files = sorted(fng_dir.glob("*.ndjson"))
-            if files:
-                try:
-                    lines = [ln for ln in files[-1].read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-                    if lines:
-                        obj = json.loads(lines[-1])
-                        series = (obj.get("series") or {}).get("fng") or []
-                        if series:
-                            ts, val = series[-1]
-                            sections.append(f"- Fear & Greed Index (alternative.me): {val} ({ts[:10]})")
-                            break
-                except Exception:
-                    pass
+        files = _iter_ndjson_files(raw_dir / "fng" / d)
+        if files:
+            try:
+                lines = _read_ndjson_lines(files[-1])
+                if lines:
+                    obj = json.loads(lines[-1])
+                    series = (obj.get("series") or {}).get("fng") or []
+                    if series:
+                        ts, val = series[-1]
+                        sections.append(f"- Fear & Greed Index (alternative.me): {val} ({ts[:10]})")
+                        break
+            except Exception:
+                pass
 
     # 2. Binance CMS official announcements
     cms_titles: list[str] = []
     seen_cms: set[str] = set()
     for d in dates:
-        cms_dir = raw_dir / "binance_cms" / d
-        if not cms_dir.exists():
-            continue
-        for f in sorted(cms_dir.glob("*.ndjson")):
+        for f in _iter_ndjson_files(raw_dir / "binance_cms" / d):
             try:
-                for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if not ln.strip():
-                        continue
+                for ln in _read_ndjson_lines(f):
                     obj = json.loads(ln)
                     fields = obj.get("fields") or {}
                     title = str(fields.get("title") or "").strip()
@@ -248,12 +262,9 @@ def load_lab_collector_context(
         items_out: list[str] = []
         seen_t: set[str] = set()
         for d in dates:
-            sdir = raw_dir / src_name / d
-            if not sdir.exists():
-                continue
-            for f in sorted(sdir.glob("*.ndjson")):
+            for f in _iter_ndjson_files(raw_dir / src_name / d):
                 try:
-                    lines = [ln for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+                    lines = _read_ndjson_lines(f)
                     if not lines:
                         continue
                     obj = json.loads(lines[-1])
@@ -335,7 +346,7 @@ def detect_urgent_binance_cms(
     if not today_dir.exists():
         return False, since_ts, ""
 
-    files = sorted(today_dir.glob("*.ndjson"))
+    files = _iter_ndjson_files(today_dir)
     if not files:
         return False, since_ts, ""
 
@@ -354,9 +365,7 @@ def detect_urgent_binance_cms(
     urgent_title = ""
     for f in files:
         try:
-            for ln in f.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if not ln.strip():
-                    continue
+            for ln in _read_ndjson_lines(f):
                 obj = json.loads(ln)
                 seen_iso = obj.get("first_seen_at")
                 if not seen_iso:
