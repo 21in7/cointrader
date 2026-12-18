@@ -421,18 +421,27 @@ class DecisionGate:
             clean_syms = ["BTCUSDT"] + clean_syms
         now_kst = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
         local_ctx = load_lab_collector_context(clean_syms)
-        collector_block = (
-            f"\n\nVERIFIED LOCAL COLLECTOR FEED (primary sources collected in real time — prioritize these):\n"
-            f"{local_ctx}\n"
-            if local_ctx
-            else ""
-        )
+        if local_ctx:
+            source_instruction = (
+                "Use BOTH the verified local collector feed below AND web search to verify actual news "
+                "published within the last 48 hours. "
+            )
+            collector_block = (
+                f"\n\nVERIFIED LOCAL COLLECTOR FEED (primary sources collected in real time — prioritize these):\n"
+                f"{local_ctx}\n"
+            )
+        else:
+            source_instruction = (
+                "Use web search to verify actual news published within the last 48 hours. "
+                "Do NOT mention missing local feeds. "
+            )
+            collector_block = ""
         prompt = (
             f"Current time is {now_kst} (Korea Standard Time, UTC+9). "
-            f"Use BOTH the verified local collector feed below AND web search to verify actual news "
-            f"published within the last 48 hours. "
+            f"{source_instruction}"
             f"STRICT ANTI-HALLUCINATION RULES: "
-            f"(1) Report ONLY facts directly observed in the local collector feed or web search results. "
+            f"(1) Report ONLY facts directly observed in the search results"
+            f"{' or local collector feed' if local_ctx else ''}. "
             f"(2) NEVER invent, extrapolate, or guess FOMC rate decisions, CPI numbers, ETF flows, hacks, or dates. "
             f"(3) Every reported event MUST include the source name in parentheses, e.g., (Binance CMS), (Fed RSS), (SEC), (GDELT), (Reuters), (CoinDesk). "
             f"(4) Ignore routine price or percentage moves and older historical incidents. "

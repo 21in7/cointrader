@@ -120,9 +120,7 @@ pipeline {
             steps {
                 script {
                     sh 'ssh root@10.1.10.24 "mkdir -p /root/cointrader/data/.collector_empty /root/cointrader/reports /root/cointrader/logs"'
-                    if (env.COMPOSE_CHANGED == 'true') {
-                        sh 'scp docker-compose.yml root@10.1.10.24:/root/cointrader/'
-                    }
+                    sh 'ssh root@10.1.10.24 "cat > /root/cointrader/docker-compose.yml" < docker-compose.yml'
 
                     // 변경된 서비스만 pull & recreate (레거시 cointrader/ls-ratio-collector는 제외)
                     def services = []
