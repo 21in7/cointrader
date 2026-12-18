@@ -860,9 +860,29 @@ class MTFPullbackBot:
             else:
                 logger.warning(f"[MTFBot] Binance MAINNET 실거래 연동 활성화: {raw_sym}")
 
+    def _startup_mode_label(self) -> str:
+        """시작 로그용 주문 모드 라벨."""
+        return {
+            "MAINNET": "MAINNET 실거래 모드",
+            "DEMO": "DEMO 테스트넷 모드",
+        }.get(self._order_mode, "Dry-run OOS 모드")
+
+    def _discord_header(self) -> str:
+        """Discord 알림용 모드 태그: [MTF MAINNET] / [MTF DEMO] / [MTF Dry-run]."""
+        tag = self._order_mode if self._order_mode in ("MAINNET", "DEMO") else "Dry-run"
+        return f"[MTF {tag}]"
+
+    def _entry_header(self, side: str) -> str:
+        """진입 알림 헤더 — 모드별 라벨 + 심볼 포함."""
+        if self._order_mode == "MAINNET":
+            return f"**[MTF MAINNET] {self.symbol} {side} 실진입**"
+        if self._order_mode == "DEMO":
+            return f"**[MTF DEMO] {self.symbol} {side} 진입**"
+        return f"**[MTF Dry-run] {self.symbol} 가상 {side} 진입**"
+
     async def run(self):
         """메인 루프: 30초 폴링 → 15m 캔들 close 감지 → 신호 판정."""
-        logger.info(f"[MTFBot] 시작: {self.symbol} (Dry-run OOS 모드)")
+        logger.info(f"[MTFBot] 시작: {self.symbol} ({self._startup_mode_label()})")
 
         await self.fetcher.initialize()
         if self._demo_exchange is not None:
@@ -1124,7 +1144,7 @@ class MTFPullbackBot:
                 sl_dist = abs(result["entry_price"] - result["sl_price"])
                 tp_dist = abs(result["tp_price"] - result["entry_price"])
                 self.notifier.notify_info(
-                    f"**[MTF Dry-run] 가상 {side} 진입**\n"
+                    f"{self._entry_header(side)}\n"
                     f"진입가: `{result['entry_price']:.4f}` | ATR: `{result['atr']:.6f}`\n"
                     f"SL: `{result['sl_price']:.4f}` ({sl_dist:.4f}) | "
                     f"TP: `{result['tp_price']:.4f}` ({tp_dist:.4f})\n"
@@ -1339,7 +1359,7 @@ class MTFPullbackBot:
             self.executor.close_position(f"SL 히트 ({exit_price:.4f})", exit_price, pnl_bps)
             self._schedule_demo_order_cleanup()
             self.notifier.notify_info(
-                f"**[MTF Dry-run] {pos} SL 청산**\n"
+                f"**{self._discord_header()} {self.symbol} {pos} SL 청산**\n"
                 f"진입: `{entry:.4f}` → 청산: `{exit_price:.4f}`\n"
                 f"PnL: `{pnl_bps:+.1f}bps`"
             )
@@ -1351,7 +1371,7 @@ class MTFPullbackBot:
             self.executor.close_position(f"SL 히트 ({exit_price:.4f})", exit_price, pnl_bps)
             self._schedule_demo_order_cleanup()
             self.notifier.notify_info(
-                f"**[MTF Dry-run] {pos} SL 청산**\n"
+                f"**{self._discord_header()} {self.symbol} {pos} SL 청산**\n"
                 f"진입: `{entry:.4f}` → 청산: `{exit_price:.4f}`\n"
                 f"PnL: `{pnl_bps:+.1f}bps`"
             )
@@ -1363,7 +1383,7 @@ class MTFPullbackBot:
             self.executor.close_position(f"TP 히트 ({exit_price:.4f})", exit_price, pnl_bps)
             self._schedule_demo_order_cleanup()
             self.notifier.notify_info(
-                f"**[MTF Dry-run] {pos} TP 청산**\n"
+                f"**{self._discord_header()} {self.symbol} {pos} TP 청산**\n"
                 f"진입: `{entry:.4f}` → 청산: `{exit_price:.4f}`\n"
                 f"PnL: `{pnl_bps:+.1f}bps`"
             )

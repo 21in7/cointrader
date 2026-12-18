@@ -629,3 +629,47 @@ class TestDynamicSizing:
         await bot._sync_exchange_position()
         assert bot.executor.current_position is None
         assert ex.cancel_all_orders.await_count == 1
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Test: 모드 기반 Discord/시작 로그 라벨 (_order_mode 연동)
+# ═══════════════════════════════════════════════════════════════════
+
+
+class TestModeLabels:
+    """진입/청산 알림 헤더와 시작 로그가 _order_mode를 반영하는지 검증."""
+
+    def _make_bot(self, order_mode: str):
+        from src.mtf_bot import MTFPullbackBot
+        bot = MTFPullbackBot(symbol="XRP/USDT:USDT", use_btc_filter=False)
+        bot._order_mode = order_mode
+        return bot
+
+    @pytest.mark.parametrize("mode,expected_header", [
+        ("MAINNET", "**[MTF MAINNET] XRP/USDT:USDT LONG 실진입**"),
+        ("DEMO", "**[MTF DEMO] XRP/USDT:USDT SHORT 진입**"),
+        ("DRY_RUN", "**[MTF Dry-run] XRP/USDT:USDT 가상 LONG 진입**"),
+    ])
+    def test_entry_header_matches_mode(self, mode, expected_header):
+        bot = self._make_bot(mode)
+        side = "LONG" if "LONG" in expected_header else "SHORT"
+        assert bot._entry_header(side) == expected_header
+
+    @pytest.mark.parametrize("mode,expected_label", [
+        ("MAINNET", "MAINNET 실거래 모드"),
+        ("DEMO", "DEMO 테스트넷 모드"),
+        ("DRY_RUN", "Dry-run OOS 모드"),
+    ])
+    def test_startup_label_matches_mode(self, mode, expected_label):
+        bot = self._make_bot(mode)
+        assert bot._startup_mode_label() == expected_label
+
+    @pytest.mark.parametrize("mode,expected_tag", [
+        ("MAINNET", "[MTF MAINNET]"),
+        ("DEMO", "[MTF DEMO]"),
+        ("DRY_RUN", "[MTF Dry-run]"),
+        ("UNKNOWN", "[MTF Dry-run]"),
+    ])
+    def test_discord_header_falls_back_to_dryrun(self, mode, expected_tag):
+        bot = self._make_bot(mode)
+        assert bot._discord_header() == expected_tag
